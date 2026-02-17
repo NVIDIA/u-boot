@@ -883,6 +883,79 @@ static int ftgmac100_probe(struct udevice *dev)
 		}
 	}
 
+	/* Get sgmii phy driver and initialize the sgmii BEFORE PHY init
+	 * This is required for AST2700 SGMII with fixed-link
+	 */
+	if (device_is_compatible(dev, "aspeed,ast2700-mac") &&
+	    pdata->phy_interface == PHY_INTERFACE_MODE_SGMII) {
+		ofnode fixed_link_node;
+		u32 link_speed = 0;
+		bool is_fixed_link = false;
+		bool sgmii_phy_available = false;
+
+		/* Try to get SGMII phy by name first */
+		ret = generic_phy_get_by_name(dev, "sgmii", &priv->sgmii);
+		if (ret) {
+			/* Try to get by index 0 as fallback */
+			ret = generic_phy_get_by_index(dev, 0, &priv->sgmii);
+			if (ret) {
+				/* For fixed-link, we might not need explicit SGMII phy
+				 * if the SGMII controller is already configured
+				 */
+				sgmii_phy_available = false;
+			} else {
+				sgmii_phy_available = true;
+			}
+		} else {
+			sgmii_phy_available = true;
+		}
+
+		is_fixed_link = ofnode_phy_is_fixed_link(dev_ofnode(dev), &fixed_link_node);
+
+		if (is_fixed_link) {
+			/* Read fixed-link speed directly from device tree */
+			link_speed = ofnode_read_u32_default(fixed_link_node,
+							    "speed", 0);
+
+			if (!link_speed) {
+				/* Try old binding format */
+				u32 old_val[5];
+				if (!ofnode_read_u32_array(dev_ofnode(dev),
+							    "fixed-link", old_val,
+							    ARRAY_SIZE(old_val)))
+					link_speed = old_val[2];
+			}
+
+			if (link_speed) {
+				if (sgmii_phy_available) {
+					ret = generic_phy_set_speed(&priv->sgmii, link_speed);
+					if (ret) {
+						dev_warn(dev, "Failed to set sgmii speed to %d: %d (continuing anyway)\n",
+							 link_speed, ret);
+						/* Don't fail - SGMII might be configured elsewhere */
+					}
+				} else {
+					dev_warn(dev, "SGMII phy not available, cannot set speed to %d Mbps\n",
+						 link_speed);
+					dev_warn(dev, "SGMII speed should be configured by bootloader or hardware\n");
+					/* Continue anyway - the SGMII might be pre-configured */
+				}
+			} else {
+				dev_err(dev, "Failed to read fixed-link speed from device tree\n");
+				ret = -EINVAL;
+				goto out;
+			}
+		} else {
+			if (sgmii_phy_available) {
+				ret = generic_phy_init(&priv->sgmii);
+				if (ret) {
+					dev_err(dev, "Failed to initialize sgmii: %d\n", ret);
+					goto out;
+				}
+			}
+		}
+	}
+
 	ret = ftgmac100_phy_init(dev);
 	if (ret) {
 		dev_err(dev, "Failed to initialize PHY: %d\n", ret);
@@ -890,23 +963,6 @@ static int ftgmac100_probe(struct udevice *dev)
 	}
 
 	ftgmac_read_hwaddr(dev);
-
-	/* Get sgmii phy driver and initialize the sgmii */
-	if (device_is_compatible(dev, "aspeed,ast2700-mac") &&
-	    pdata->phy_interface == PHY_INTERFACE_MODE_SGMII) {
-		ret = generic_phy_get_by_name(dev, "sgmii", &priv->sgmii);
-		if (ret) {
-			dev_err(dev, "Unable to get sgmii");
-			goto out;
-		}
-		if (ofnode_phy_is_fixed_link(dev_ofnode(dev), NULL)) {
-			struct fixed_link *link = priv->phydev->priv;
-
-			generic_phy_set_speed(&priv->sgmii, link->link_speed);
-		} else {
-			generic_phy_init(&priv->sgmii);
-		}
-	}
 
 out:
 	if (ret)
