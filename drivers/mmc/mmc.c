@@ -20,6 +20,9 @@
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <power/regulator.h>
+#if CONFIG_IS_ENABLED(MMC_PWRSEQ)
+#include <pwrseq.h>
+#endif
 #include <malloc.h>
 #include <memalign.h>
 #include <linux/list.h>
@@ -2854,6 +2857,20 @@ int mmc_get_op_cond(struct mmc *mmc, bool quiet)
 	}
 	if (err)
 		return err;
+
+#if CONFIG_IS_ENABLED(DM_MMC) && CONFIG_IS_ENABLED(MMC_PWRSEQ)
+	{
+		struct udevice *pwr_dev;
+
+		if (!uclass_get_device_by_phandle(UCLASS_PWRSEQ, mmc->dev,
+						  "mmc-pwrseq", &pwr_dev)) {
+			err = pwrseq_set_power(pwr_dev, true);
+			if (err)
+				pr_warn("%s: pwrseq reset failed: %d\n",
+					mmc->dev->name, err);
+		}
+	}
+#endif
 
 #if CONFIG_IS_ENABLED(DM_MMC)
 	/*
