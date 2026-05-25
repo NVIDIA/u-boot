@@ -12,9 +12,20 @@
 #include <asm/gpio.h>
 #include "uboot_osal.h"
 
-/* GPIO Configuration for AST2700 - RTL Switch Control */
-#define RTL_GPIO_MDC	172  /* GPIO V4 - SMI Clock */
-#define RTL_GPIO_SDA	173  /* GPIO V5 - SMI Data */
+/* GPIO Configuration for AST2700 - RTL Switch Control
+ *
+ * These are GLOBAL u-boot GPIO numbers, not pin offsets within the SoC1
+ * GPIO controller. When the AST2700 had only a single GPIO controller
+ * exposed to u-boot, global N matched pin offset N, so V4 = 172 / V5 = 173.
+ *
+ * After the AST2700 SDK update that introduced a second SoC0 GPIO
+ * controller (ngpios = 12) ahead of the SoC1 controller in DT order,
+ * u-boot allocates globals 0..11 to that new controller and shifts the
+ * SoC1 controller's pins to start at global 12. Under that layout,
+ * V4 = 172 + 12 = 184 and V5 = 173 + 12 = 185.
+ */
+#define RTL_GPIO_MDC	184  /* GPIO V4 - SMI Clock */
+#define RTL_GPIO_SDA	185  /* GPIO V5 - SMI Data  */
 
 /* External GPIO variables for SMI (defined in smi.c) */
 extern unsigned int smi_SCK;
