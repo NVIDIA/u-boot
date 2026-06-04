@@ -7,12 +7,15 @@
 #include <command.h>
 #include <linux/delay.h>
 
+#ifdef CONFIG_CMD_RTL_SWITCH
 /* External RTL switch initialization functions */
 extern int rtl_early_init(void);
 extern int rtl_port_mode_force(int port, int speed_mbps, int full_duplex);
+#endif
 
 int board_late_init(void)
 {
+#ifdef CONFIG_CMD_RTL_SWITCH
 	int ret;
 
 	printf("\n");
@@ -40,6 +43,7 @@ int board_late_init(void)
 	}
 
 	printf("=== RTL Switch Initialization Complete ===\n\n");
+#endif /* CONFIG_CMD_RTL_SWITCH */
 
 	return 0;
 }

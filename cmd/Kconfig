@@ -2886,4 +2886,13 @@ config CMD_MESON
 	default y
 	help
 	  Enable useful commands for the Meson Soc family developed by Amlogic Inc.
+
+config CMD_RTL_SWITCH
+	bool "Realtek switch SDK init and management commands"
+	depends on ARCH_ASPEED
+	default n
+	help
+	  Compile in the vendored Realtek switch SDK (cmd/realtek) together
+	  with the rtl_* board init hooks invoked from board_late_init().
+
 endmenu

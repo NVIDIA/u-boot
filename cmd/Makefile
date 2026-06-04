@@ -218,7 +218,7 @@ obj-$(CONFIG_CMD_PVBLOCK) += pvblock.o
 obj-$(CONFIG_ARCH_ASPEED) += aspeed/
 
 # Realtek Switch SDK
-obj-y += realtek/
+obj-$(CONFIG_CMD_RTL_SWITCH) += realtek/
 
 # Power
 obj-$(CONFIG_CMD_PMIC) += pmic.o

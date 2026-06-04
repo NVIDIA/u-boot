@@ -4,10 +4,10 @@
 #
 
 # Include the RTL Switch SDK
-obj-y += rtl-switch-sdk/
+obj-$(CONFIG_CMD_RTL_SWITCH) += rtl-switch-sdk/
 
 # Include command implementations
-obj-y += rtl_cmd.o
+obj-$(CONFIG_CMD_RTL_SWITCH) += rtl_cmd.o
 
 
 
