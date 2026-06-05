@@ -15,6 +15,7 @@
 #include <fdtdec.h>
 #include <log.h>
 #include <malloc.h>
+#include <mapmem.h>
 #include <reset.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
@@ -28,11 +29,30 @@
 #define UDC_MAX_ENDPOINTS	21
 #define EP_DMA_SIZE		2048
 
+/*
+ * AST2700 vHub DMA registers carry only the low address bits. Keep gadget
+ * buffers in CPU SRAM so descriptor fetches do not depend on >32-bit DRAM
+ * addresses allocated by U-Boot's heap.
+ */
+#define AST2700_USB_DMA_SRAM_BASE	0x10000000UL
+#define AST2700_USB_DMA_SRAM_SIZE	0x20000UL
+#define AST2700_USB_DMA_DESC_ALIGN	0x1000UL
+#define AST2700_USB_DMA_EP_BUF_SIZE	(EP_DMA_SIZE * UDC_MAX_ENDPOINTS)
+
 /* define to use descriptor mode */
 #define AST_EP_DESC_MODE
 
 /* could be 32/256 stages */
 #define AST_EP_NUM_OF_DESC	256
+
+#define AST2700_USB_DMA_DESC_SIZE	(AST_EP_NUM_OF_DESC * sizeof(struct aspeed_ep_desc))
+#define AST2700_USB_DMA_DESC_BASE	(AST2700_USB_DMA_SRAM_BASE + \
+				 ALIGN(AST2700_USB_DMA_EP_BUF_SIZE, \
+				       AST2700_USB_DMA_DESC_ALIGN))
+#define AST2700_USB_DMA_TOTAL_SIZE	(AST2700_USB_DMA_DESC_BASE - \
+				 AST2700_USB_DMA_SRAM_BASE + \
+				 ((UDC_MAX_ENDPOINTS - 1) * \
+				  AST2700_USB_DMA_DESC_SIZE))
 
 /*************************************************************************************/
 #define AST_VHUB_CTRL				0x00
@@ -54,6 +74,7 @@
 
 #define AST_VHUB_SETUP_DATA0			0x80
 #define AST_VHUB_SETUP_DATA1			0x84
+#define AST_VHUB_PHY_CTRL			0x800
 
 /*  ************************************************************************************/
 /* AST_VHUB_CTRL				0x00 */
@@ -61,6 +82,12 @@
 #define EP_LONG_DESC_MODE			BIT(18)
 #define ROOT_PHY_RESET_DIS			BIT(11)
 #define ROOT_UPSTREAM_EN			BIT(0)
+
+#define AST2700_VHUBC_BASE			0x14120000UL
+#define AST2700_VHUBD_BASE			0x14122000UL
+#define AST2700_CPU_VHUB_SRAM_ACCESS		BIT(4)
+#define AST2700_IO_VHUB_AHBM_ADDR34		BIT(5)
+#define AST2700_IO_VHUB_SRAM_ACCESS		BIT(10)
 
 /* AST_VHUB_ISR					0x0C */
 #define ISR_EP_NAK				BIT(17)
@@ -333,6 +360,7 @@ static void aspeed_udc_ep0_queue(struct aspeed_udc_ep *ep,
 {
 	struct aspeed_udc_priv *udc = ep->udc;
 	u16 tx_len;
+	u8 *buf;
 	void __iomem *reg;
 
 	if ((req->req.length - req->req.actual) > ep->ep.maxpacket)
@@ -340,8 +368,15 @@ static void aspeed_udc_ep0_queue(struct aspeed_udc_ep *ep,
 	else
 		tx_len = req->req.length - req->req.actual;
 
-	writel(req->req.dma + req->req.actual,
-	       udc->udc_base + AST_VHUB_EP0_DATA_BUFF);
+	buf = (u8 *)req->req.buf + req->req.actual;
+	if (ep->ep_dir && tx_len) {
+		memcpy(udc->ep0_ctrl_buf, buf, tx_len);
+		flush_dcache_range((ulong)udc->ep0_ctrl_buf,
+				   ALIGN((ulong)udc->ep0_ctrl_buf + tx_len,
+					 CONFIG_SYS_CACHELINE_SIZE));
+	}
+
+	writel(udc->ep0_ctrl_dma, udc->udc_base + AST_VHUB_EP0_DATA_BUFF);
 
 	SETUP_DBG("ep0 REQ buf: %lx, dma: %llx , txlen: %d (%d/%d) ,dir: %s\n",
 		  (uintptr_t)req->req.buf, req->req.dma + req->req.actual,
@@ -422,6 +457,9 @@ void aspeed_udc_ep0_out(struct aspeed_udc_priv *udc)
 
 	req = list_entry(ep->queue.next, struct aspeed_udc_request,
 			 queue);
+
+	if (rx_len && req->req.buf)
+		memcpy((u8 *)req->req.buf + req->req.actual, udc->ep0_ctrl_buf, rx_len);
 
 	req->req.actual += rx_len;
 
@@ -946,8 +984,10 @@ static void aspeed_udc_isr(struct aspeed_udc_priv *udc)
 	spin_lock_irqsave(&udc->lock, flags);
 	isr = readl(base + AST_VHUB_ISR);
 	isr &= 0x3ffff;
-	if (!isr)
+	if (!isr) {
+		spin_unlock_irqrestore(&udc->lock, flags);
 		return;
+	}
 	writel(isr, base + AST_VHUB_ISR);
 	UDC_DBG("%s: isr: 0x%x\n", __func__, isr);
 	ret = readl_poll_timeout(base + AST_VHUB_ISR, val,
@@ -1048,12 +1088,17 @@ static void aspeed_udc_ep_init(struct aspeed_udc_priv *udc)
 
 			/* allocate endpoint descrptor list (Note: must be DMA memory) */
 			if (udc->desc_mode) {
+				ep->dma_desc_dma_handle =
+					AST2700_USB_DMA_DESC_BASE +
+					((i - 1) * AST2700_USB_DMA_DESC_SIZE);
 				ep->dma_desc_list =
-					dma_alloc_coherent(AST_EP_NUM_OF_DESC *
-						sizeof(struct aspeed_ep_desc),
-						(unsigned long *)
-						&ep->dma_desc_dma_handle
-						);
+					map_physmem(ep->dma_desc_dma_handle,
+						    AST2700_USB_DMA_DESC_SIZE,
+						    MAP_NOCACHE);
+				if (\!ep->dma_desc_list)
+					printf("%s: failed to map desc list for %s at 0x%llx\n",
+					       __func__, ep->ep.name,
+					       (u64)ep->dma_desc_dma_handle);
 				ep->dma_desc_list_wptr = 0;
 			}
 
@@ -1145,6 +1190,21 @@ int dm_usb_gadget_handle_interrupts(struct udevice *dev)
 	return 0;
 }
 
+static void aspeed_udc_enable_sram_dma(struct aspeed_udc_priv *udc)
+{
+	uintptr_t base = (uintptr_t)udc->udc_base;
+	void __iomem *phy_ctrl = (u8 __iomem *)udc->udc_base + AST_VHUB_PHY_CTRL;
+	u32 val;
+
+	val = readl(phy_ctrl);
+	if (base == AST2700_VHUBC_BASE || base == AST2700_VHUBD_BASE)
+		val |= AST2700_IO_VHUB_SRAM_ACCESS | AST2700_IO_VHUB_AHBM_ADDR34;
+	else
+		val |= AST2700_CPU_VHUB_SRAM_ACCESS;
+
+	writel(val, phy_ctrl);
+}
+
 static int udc_init(struct aspeed_udc_priv *udc)
 {
 	void __iomem *base;
@@ -1212,6 +1272,7 @@ static int aspeed_udc_probe(struct udevice *dev)
 		dev_err(dev, "%s: udc_init failed\n", __func__);
 		return -EINVAL;
 	}
+	aspeed_udc_enable_sram_dma(udc);
 
 	spin_lock_init(&udc->lock);
 	udc->gadget.ops			= &aspeed_gadget_ops;
@@ -1230,9 +1291,21 @@ static int aspeed_udc_probe(struct udevice *dev)
 	/* * Allocate DMA buffers for all EP0s in one chunk,
 	 * one per port and one for the vHub itself
 	 */
-	udc->ep0_ctrl_buf =
-		dma_alloc_coherent(EP_DMA_SIZE * UDC_MAX_ENDPOINTS,
-				   (unsigned long *)&udc->ep0_ctrl_dma);
+	if (AST2700_USB_DMA_TOTAL_SIZE > AST2700_USB_DMA_SRAM_SIZE) {
+		dev_err(dev, "USB SRAM DMA layout is too large: 0x%lx > 0x%lx\n",
+			AST2700_USB_DMA_TOTAL_SIZE, AST2700_USB_DMA_SRAM_SIZE);
+		return -ENOMEM;
+	}
+
+	udc->ep0_ctrl_dma = AST2700_USB_DMA_SRAM_BASE;
+	udc->ep0_ctrl_buf = map_physmem(udc->ep0_ctrl_dma,
+					AST2700_USB_DMA_EP_BUF_SIZE,
+					MAP_NOCACHE);
+	if (\!udc->ep0_ctrl_buf) {
+		dev_err(dev, "failed to map USB SRAM DMA buffer\n");
+		return -ENOMEM;
+	}
+	memset(udc->ep0_ctrl_buf, 0, AST2700_USB_DMA_EP_BUF_SIZE);
 
 	INIT_LIST_HEAD(&udc->gadget.ep_list);
 
@@ -1280,6 +1353,7 @@ static int aspeed_udc_of_to_plat(struct udevice *dev)
 static int aspeed_udc_remove(struct udevice *dev)
 {
 	struct aspeed_udc_priv *udc = dev_get_priv(dev);
+	int i;
 
 	usb_del_gadget_udc(&udc->gadget);
 	if (udc->gadget_driver)
@@ -1292,7 +1366,13 @@ static int aspeed_udc_remove(struct udevice *dev)
 
 	clk_release_all(&udc->clk, 1);
 
-	dma_free_coherent(udc->ep0_ctrl_buf);
+	for (i = 1; i < UDC_MAX_ENDPOINTS; i++) {
+		if (udc->ep[i].dma_desc_list)
+			unmap_physmem(udc->ep[i].dma_desc_list, MAP_NOCACHE);
+	}
+
+	if (udc->ep0_ctrl_buf)
+		unmap_physmem(udc->ep0_ctrl_buf, MAP_NOCACHE);
 
 	return 0;
 }
