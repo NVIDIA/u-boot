@@ -1095,7 +1095,7 @@ static void aspeed_udc_ep_init(struct aspeed_udc_priv *udc)
 					map_physmem(ep->dma_desc_dma_handle,
 						    AST2700_USB_DMA_DESC_SIZE,
 						    MAP_NOCACHE);
-				if (\!ep->dma_desc_list)
+				if (!ep->dma_desc_list)
 					printf("%s: failed to map desc list for %s at 0x%llx\n",
 					       __func__, ep->ep.name,
 					       (u64)ep->dma_desc_dma_handle);
@@ -1301,7 +1301,7 @@ static int aspeed_udc_probe(struct udevice *dev)
 	udc->ep0_ctrl_buf = map_physmem(udc->ep0_ctrl_dma,
 					AST2700_USB_DMA_EP_BUF_SIZE,
 					MAP_NOCACHE);
-	if (\!udc->ep0_ctrl_buf) {
+	if (!udc->ep0_ctrl_buf) {
 		dev_err(dev, "failed to map USB SRAM DMA buffer\n");
 		return -ENOMEM;
 	}
