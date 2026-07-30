@@ -61,3 +61,14 @@ config CMD_ASPEED_MBOX
 	default n
 	help
 	  Enable ASPEED Mailbox commands for AST2700A1 SoC.
+
+config CMD_ASPEED_VERIFIED_RECOVERY
+	bool "Verified AST2700 SPI recovery"
+	depends on ASPEED_AST2700
+	depends on CMD_DFU && DFU_OVER_USB && CMD_SF
+	select DFU_RAM
+	select SHA384
+	help
+	  Stage a complete AST2700 firmware image in RAM, authenticate its
+	  Caliptra authorization manifest and component hashes, program only
+	  the firmware portion of SPI flash, and verify the result by readback.

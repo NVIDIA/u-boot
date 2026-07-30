@@ -8,6 +8,8 @@
 #include <misc.h>
 #include <u-boot/cptra_ipc.h>
 
+#define CPTRA_IPC_TIMEOUT_MS	30000
+
 enum misc_op {
 	MISC_OP_READ,
 	MISC_OP_WRITE
@@ -109,6 +111,7 @@ int cptra_ipc_trigger(enum cptra_ipc_cmd cmd)
 int cptra_ipc_receive(enum cptra_ipc_rx_type type, void *output, int output_size)
 {
 	uint32_t msg[8];
+	ulong start = get_timer(0);
 	int ret = 0;
 
 	/* polling to check rx ready */
@@ -116,6 +119,11 @@ int cptra_ipc_receive(enum cptra_ipc_rx_type type, void *output, int output_size
 		ret = do_mbox_ioctl(MBOX_IOCTL_RECV, msg);
 		if (ret == 0)
 			break;
+		if (get_timer(start) > CPTRA_IPC_TIMEOUT_MS) {
+			pr_warn("Caliptra IPC response timed out\n");
+			return -ETIMEDOUT;
+		}
+		schedule();
 	}
 
 	if (type == CPTRA_IPC_RX_TYPE_INTERNAL) {

@@ -190,6 +190,21 @@ static inline int spi_flash_erase(struct spi_flash *flash, u32 offset,
 }
 #endif
 
+/**
+ * spi_flash_update() - Update changed SPI flash sectors
+ *
+ * Compare flash contents with @buf, then erase and rewrite only sectors which
+ * differ.
+ *
+ * @flash:	SPI flash device
+ * @offset:	Offset into the device in bytes
+ * @len:	Number of bytes to compare and update
+ * @buf:	Buffer containing the desired contents
+ * Return: 0 if OK, nonzero on error
+ */
+int spi_flash_update(struct spi_flash *flash, u32 offset, size_t len,
+		     const void *buf);
+
 static inline int spi_flash_protect(struct spi_flash *flash, u32 ofs, u32 len,
 					bool prot)
 {
