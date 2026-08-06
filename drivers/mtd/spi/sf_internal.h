@@ -69,6 +69,13 @@ struct flash_info {
 #define SPI_NOR_HAS_SST26LOCK	BIT(15)	/* Flash supports lock/unlock via BPR */
 #define SPI_NOR_OCTAL_READ	BIT(16)	/* Flash supports Octal Read */
 #define SPI_NOR_OCTAL_DTR_READ	BIT(17)	/* Flash supports Octal DTR Read */
+/*
+ * Some Winbond parts use SR1[5] as BP3 and place TB in SR1[6], instead of
+ * using the conventional BP[2:0] and TB-in-SR1[5] layout.
+ */
+#define SPI_NOR_4BIT_BP		BIT(18)
+#define SPI_NOR_TB_SR_BIT6	BIT(19)
+#define SPI_NOR_HAS_WPS		BIT(20) /* Winbond SR3 WPS block protection */
 };
 
 extern const struct flash_info spi_nor_ids[];

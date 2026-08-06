@@ -375,10 +375,22 @@ static int do_spi_flash_erase(int argc, char *const argv[])
 		return CMD_RET_FAILURE;
 	}
 
-	if (flash->flash_is_unlocked &&
-	    !flash->flash_is_unlocked(flash, offset, len)) {
-		printf("ERROR: flash area is locked\n");
-		return CMD_RET_FAILURE;
+	/*
+	 * len describes the remaining flash or partition after offset. Check only
+	 * the size requested by this erase command, otherwise a protected later
+	 * range can incorrectly reject an erase of an unlocked range.
+	 */
+	if (flash->flash_is_unlocked) {
+		ret = flash->flash_is_unlocked(flash, offset, size);
+		if (ret < 0) {
+			printf("ERROR: failed to read flash protection status: %d\n",
+			       ret);
+			return CMD_RET_FAILURE;
+		}
+		if (!ret) {
+			printf("ERROR: flash area is locked\n");
+			return CMD_RET_FAILURE;
+		}
 	}
 
 	ret = spi_flash_erase(flash, offset, size);
@@ -389,6 +401,49 @@ static int do_spi_flash_erase(int argc, char *const argv[])
 		printf("OK\n");
 
 	return ret ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+}
+
+static int do_spi_flash_status(void)
+{
+	static const u8 status_opcodes[] = { 0x05, 0x35, 0x15 };
+	u8 status[ARRAY_SIZE(status_opcodes)];
+	int ret;
+	int i;
+
+	if (strncmp(flash->name, "w25q", 4)) {
+		puts("sf status is supported only for Winbond W25 flashes\n");
+		return CMD_RET_FAILURE;
+	}
+
+	/*
+	 * Winbond W25Q parts expose status registers 1, 2 and 3 through
+	 * 05h, 35h and 15h respectively. Use the SPI-NOR register-read
+	 * callback rather than spi_xfer(): ASPEED SMC implements SPI-memory
+	 * operations but has no generic xfer callback for the sspi command.
+	 */
+	for (i = 0; i < ARRAY_SIZE(status_opcodes); i++) {
+		ret = flash->read_reg(flash, status_opcodes[i], &status[i], 1);
+		if (ret) {
+			printf("Failed to read status register %d: %d\n", i + 1,
+			       ret);
+			return CMD_RET_FAILURE;
+		}
+	}
+
+	printf("SR1=0x%02x SR2=0x%02x SR3=0x%02x\n", status[0], status[1],
+	       status[2]);
+	if (flash->flash_is_unlocked) {
+		ret = flash->flash_is_unlocked(flash, 0, flash->size);
+		if (ret < 0) {
+			printf("Failed to read flash protection status: %d\n", ret);
+			return CMD_RET_FAILURE;
+		}
+
+		printf("Flash protection: %s\n",
+		       ret ? "fully unlocked" : "locked");
+	}
+
+	return 0;
 }
 
 static int do_spi_protect(int argc, char *const argv[])
@@ -616,6 +671,8 @@ static int do_spi_flash(struct cmd_tbl *cmdtp, int flag, int argc,
 		ret = do_spi_flash_erase(argc, argv);
 	else if (strcmp(cmd, "protect") == 0)
 		ret = do_spi_protect(argc, argv);
+	else if (strcmp(cmd, "status") == 0)
+		ret = do_spi_flash_status();
 	else if (IS_ENABLED(CONFIG_CMD_SF_TEST) && !strcmp(cmd, "test"))
 		ret = do_spi_flash_test(argc, argv);
 	else
@@ -642,6 +699,7 @@ static const char long_help[] =
 	"					  or to start of mtd `partition'\n"
 	"sf protect lock/unlock sector len	- protect/unprotect 'len' bytes starting\n"
 	"					  at address 'sector'"
+	"\nsf status\t\t\t\t- display Winbond status registers 1, 2 and 3"
 #ifdef CONFIG_CMD_SF_TEST
 	"\nsf test offset len		- run a very basic destructive test"
 #endif

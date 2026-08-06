@@ -1105,7 +1105,8 @@ static int spansion_erase_non_uniform(struct spi_nor *nor, u32 addr,
 }
 #endif
 
-#if defined(CONFIG_SPI_FLASH_STMICRO) || defined(CONFIG_SPI_FLASH_SST)
+#if defined(CONFIG_SPI_FLASH_STMICRO) || defined(CONFIG_SPI_FLASH_SST) || \
+	defined(CONFIG_SPI_FLASH_WINBOND)
 #if CONFIG_IS_ENABLED(SPI_FLASH_SFDP_SUPPORT)
 static int micron_read_nvcr(struct spi_nor *nor)
 {
@@ -1202,11 +1203,251 @@ static int write_sr_and_check(struct spi_nor *nor, u8 status_new, u8 mask)
 	return ((ret & mask) != (status_new & mask)) ? -EIO : 0;
 }
 
+/*
+ * Return the SR1 block-protection field for this part. Most devices use
+ * BP[2:0], while flagged Winbond devices use SR1[5] as an additional BP3.
+ * Keeping this layout in one helper prevents SR1[5] from being interpreted as
+ * a conventional TB bit when it is actually BP3.
+ */
+static u8 stm_get_bp_mask(const struct spi_nor *nor)
+{
+	u8 mask = SR_BP2 | SR_BP1 | SR_BP0;
+
+	if (nor->info->flags & SPI_NOR_4BIT_BP)
+		mask |= SR_BP3;
+
+	return mask;
+}
+
+/*
+ * Return the SR1 top/bottom protection bit for this part. The conventional
+ * location is bit 5, but flagged Winbond devices move TB to bit 6 because bit
+ * 5 is BP3. Callers must use this with stm_get_bp_mask() when constructing or
+ * interpreting an SR1 protection range.
+ */
+static u8 stm_get_tb_mask(const struct spi_nor *nor)
+{
+	if (!(nor->flags & SNOR_F_HAS_SR_TB))
+		return 0;
+
+	return nor->info->flags & SPI_NOR_TB_SR_BIT6 ? SR_TB_BIT6 :
+		SR_TB_BIT5;
+}
+
+/*
+ * Winbond W25Q parts that advertise SPI_NOR_HAS_LOCK have SR2.CMP protection.
+ * W25Q512NW variants additionally use a fourth BP bit and can select
+ * individual-block protection with SR3.WPS. Support full-chip unlock by
+ * clearing CMP and BP bits, or by issuing Global Block Unlock in WPS mode.
+ */
+static bool winbond_has_cmp(struct spi_nor *nor)
+{
+	return JEDEC_MFR(nor->info) == SNOR_MFR_WINBOND &&
+	       nor->info->flags & SPI_NOR_HAS_LOCK;
+}
+
+static bool winbond_has_wps(struct spi_nor *nor)
+{
+	/*
+	 * WPS lock entries use device-specific block geometry. Do not add this
+	 * flag for another W25Q part until its geometry is implemented in
+	 * winbond_wps_is_unlocked().
+	 */
+	return winbond_has_cmp(nor) && nor->info->flags & SPI_NOR_HAS_WPS;
+}
+
+static int winbond_read_block_lock(struct spi_nor *nor, loff_t ofs)
+{
+	struct spi_mem_op op =
+		SPI_MEM_OP(SPI_MEM_OP_CMD(SPINOR_OP_WINBOND_RDBLOCKLOCK, 0),
+			   SPI_MEM_OP_ADDR(nor->addr_width, ofs, 0),
+			   SPI_MEM_OP_NO_DUMMY,
+			   SPI_MEM_OP_DATA_IN(1, NULL, 0));
+	u8 lock;
+	int ret;
+
+	spi_nor_setup_op(nor, &op, nor->reg_proto);
+	ret = spi_nor_read_write_reg(nor, &op, &lock);
+	if (ret < 0)
+		return ret;
+
+	return !!(lock & WINBOND_BLOCK_LOCKED);
+}
+
+/*
+ * WPS mode uses 1,054 individual lock entries: 4KiB sectors in the first
+ * and last 64KiB, and 64KiB blocks for the intervening 1022 blocks. Check
+ * every lock unit intersecting the requested range.
+ */
+static int winbond_wps_is_unlocked(struct spi_nor *nor, loff_t ofs,
+					   uint64_t len)
+{
+	loff_t end = ofs + len;
+
+	while (ofs < end) {
+		loff_t lock_ofs;
+		u32 lock_size;
+		int ret;
+
+		if (ofs < SZ_64K || ofs >= nor->mtd.size - SZ_64K)
+			lock_size = SZ_4K;
+		else
+			lock_size = SZ_64K;
+		lock_ofs = round_down(ofs, lock_size);
+
+		ret = winbond_read_block_lock(nor, lock_ofs);
+		if (ret < 0)
+			return ret;
+		if (ret)
+			return 0;
+
+		ofs = lock_ofs + lock_size;
+	}
+
+	return 1;
+}
+
+/*
+ * Prepare a Winbond W25Q unlock request before the generic STM-compatible
+ * implementation handles SR1 BP/TB protection. In WPS mode, a full-device
+ * request is completed here with Global Block Unlock; the generic range model
+ * cannot represent individual block locks, so partial WPS requests fail.
+ * WPS is read on every Winbond W25Q part, but Global Block Unlock is issued
+ * only when that part's lock geometry is modeled; otherwise fail rather than
+ * reporting a false successful unlock. In status-register mode, clear CMP
+ * for a full-device request, because CMP inverts the BP/TB protected range.
+ * The caller continues with stm_unlock() when @handled is false, including
+ * for normal partial requests with CMP=0.
+ */
+static int winbond_prepare_unlock(struct spi_nor *nor, loff_t ofs,
+				  uint64_t len, bool *handled)
+{
+	u8 sr2, sr3, expected;
+	int ret;
+
+	/* Let the generic STM-compatible unlock path handle other parts. */
+	*handled = false;
+	if (!winbond_has_cmp(nor))
+		return 0;
+
+	/* WPS selects individual-block instead of status-register protection. */
+	ret = nor->read_reg(nor, SPINOR_OP_WINBOND_RDSR3, &sr3, 1);
+	if (ret < 0)
+		return ret;
+	if (sr3 & WINBOND_SR3_WPS) {
+		if (!winbond_has_wps(nor)) {
+			/* The per-block state cannot be checked for this part. */
+			dev_err(nor->dev,
+				"unlock is unsupported with unmodeled Winbond WPS protection\n");
+			return -EOPNOTSUPP;
+		}
+
+		/* The generic range model cannot represent individual block locks. */
+		if (ofs || len != nor->mtd.size) {
+			dev_err(nor->dev,
+				"partial unlock is unsupported with W25Q512NW WPS protection\n");
+			return -EOPNOTSUPP;
+		}
+
+		/* In individual-block mode, 98h clears all volatile block locks. */
+		ret = write_enable(nor);
+		if (ret < 0)
+			return ret;
+		ret = nor->write_reg(nor, SPINOR_OP_WINBOND_GBULK, NULL, 0);
+		if (ret < 0)
+			return ret;
+		ret = spi_nor_wait_till_ready(nor);
+		if (ret < 0)
+			return ret;
+
+		/* Global Block Unlock completed the full-device request. */
+		*handled = true;
+		return 0;
+	}
+
+	/* In status-register mode, CMP in SR2 inverts the SR1 BP range. */
+	ret = nor->read_reg(nor, SPINOR_OP_WINBOND_RDSR2, &sr2, 1);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * The layout-aware STM-compatible path handles BP and TB fields, including
+	 * the W25Q512NW BP3/TB placement. CMP-inverted protection cannot be
+	 * represented by a partial request.
+	 */
+	if (ofs || len != nor->mtd.size) {
+		if (!(sr2 & WINBOND_SR2_CMP))
+			return 0;
+
+		dev_err(nor->dev,
+			"partial unlock is unsupported with W25Q512NW CMP protection\n");
+		return -EOPNOTSUPP;
+	}
+	if (!(sr2 & WINBOND_SR2_CMP))
+		return 0;
+
+	/* Clear CMP and verify that the nonvolatile SR2 update took effect. */
+	expected = sr2 & ~WINBOND_SR2_CMP;
+	ret = write_enable(nor);
+	if (ret < 0)
+		return ret;
+	ret = nor->write_reg(nor, SPINOR_OP_WINBOND_WRSR2, &expected, 1);
+	if (ret < 0)
+		return ret;
+	ret = spi_nor_wait_till_ready(nor);
+	if (ret < 0)
+		return ret;
+	ret = nor->read_reg(nor, SPINOR_OP_WINBOND_RDSR2, &sr2, 1);
+	if (ret < 0)
+		return ret;
+	if (sr2 != expected)
+		return -EIO;
+
+	/* Let stm_unlock() clear SR1 BP/TB using the part's layout. */
+	return 0;
+}
+
+/*
+ * The generic STM-compatible lock path can construct only a non-inverted
+ * SR1 BP/TB range. Refuse Winbond requests while CMP or WPS selects a
+ * different protection model, rather than reporting a successful lock of an
+ * unintended range.
+ */
+static int winbond_prepare_lock(struct spi_nor *nor)
+{
+	u8 sr2, sr3;
+	int ret;
+
+	if (!winbond_has_cmp(nor))
+		return 0;
+
+	ret = nor->read_reg(nor, SPINOR_OP_WINBOND_RDSR3, &sr3, 1);
+	if (ret < 0)
+		return ret;
+	if (sr3 & WINBOND_SR3_WPS) {
+		dev_err(nor->dev,
+			"lock is unsupported with Winbond WPS protection\n");
+		return -EOPNOTSUPP;
+	}
+
+	ret = nor->read_reg(nor, SPINOR_OP_WINBOND_RDSR2, &sr2, 1);
+	if (ret < 0)
+		return ret;
+	if (sr2 & WINBOND_SR2_CMP) {
+		dev_err(nor->dev,
+			"lock is unsupported with Winbond CMP protection\n");
+		return -EOPNOTSUPP;
+	}
+
+	return 0;
+}
+
 static void stm_get_locked_range(struct spi_nor *nor, u8 sr, loff_t *ofs,
 				 uint64_t *len)
 {
 	struct mtd_info *mtd = &nor->mtd;
-	u8 mask = SR_BP2 | SR_BP1 | SR_BP0;
+	u8 mask = stm_get_bp_mask(nor);
+	u8 tb_mask = stm_get_tb_mask(nor);
 	int shift = ffs(mask) - 1;
 	int pow;
 
@@ -1217,7 +1458,7 @@ static void stm_get_locked_range(struct spi_nor *nor, u8 sr, loff_t *ofs,
 	} else {
 		pow = ((sr & mask) ^ mask) >> shift;
 		*len = mtd->size >> pow;
-		if (nor->flags & SNOR_F_HAS_SR_TB && sr & SR_TB)
+		if (sr & tb_mask)
 			*ofs = 0;
 		else
 			*ofs = mtd->size - *len;
@@ -1261,7 +1502,8 @@ static int stm_is_unlocked_sr(struct spi_nor *nor, loff_t ofs, uint64_t len,
 
 /*
  * Lock a region of the flash. Compatible with ST Micro and similar flash.
- * Supports the block protection bits BP{0,1,2} in the status register
+ * Supports the block protection bits BP{0,1,2} or BP{0,1,2,3} in the status
+ * register
  * (SR). Does not support these features found in newer SR bitfields:
  *   - SEC: sector/block protect - only handle SEC=0 (block protect)
  *   - CMP: complement protect - only support CMP=0 (range is not complemented)
@@ -1294,12 +1536,17 @@ static int stm_is_unlocked_sr(struct spi_nor *nor, loff_t ofs, uint64_t len,
 static int stm_lock(struct spi_nor *nor, loff_t ofs, uint64_t len)
 {
 	struct mtd_info *mtd = &nor->mtd;
-	int status_old, status_new;
-	u8 mask = SR_BP2 | SR_BP1 | SR_BP0;
+	int ret, status_old, status_new;
+	u8 mask = stm_get_bp_mask(nor);
+	u8 tb_mask = stm_get_tb_mask(nor);
 	u8 shift = ffs(mask) - 1, pow, val;
 	loff_t lock_len;
 	bool can_be_top = true, can_be_bottom = nor->flags & SNOR_F_HAS_SR_TB;
 	bool use_top;
+
+	ret = winbond_prepare_lock(nor);
+	if (ret)
+		return ret;
 
 	status_old = read_sr(nor);
 	if (status_old < 0)
@@ -1347,13 +1594,13 @@ static int stm_lock(struct spi_nor *nor, loff_t ofs, uint64_t len)
 	if (!(val & mask))
 		return -EINVAL;
 
-	status_new = (status_old & ~mask & ~SR_TB) | val;
+	status_new = (status_old & ~mask & ~tb_mask) | val;
 
 	/* Disallow further writes if WP pin is asserted */
 	status_new |= SR_SRWD;
 
 	if (!use_top)
-		status_new |= SR_TB;
+		status_new |= tb_mask;
 
 	/* Don't bother if they're the same */
 	if (status_new == status_old)
@@ -1363,7 +1610,7 @@ static int stm_lock(struct spi_nor *nor, loff_t ofs, uint64_t len)
 	if ((status_new & mask) < (status_old & mask))
 		return -EINVAL;
 
-	return write_sr_and_check(nor, status_new, mask);
+	return write_sr_and_check(nor, status_new, mask | tb_mask);
 }
 
 /*
@@ -1374,12 +1621,19 @@ static int stm_lock(struct spi_nor *nor, loff_t ofs, uint64_t len)
 static int stm_unlock(struct spi_nor *nor, loff_t ofs, uint64_t len)
 {
 	struct mtd_info *mtd = &nor->mtd;
-	int status_old, status_new;
-	u8 mask = SR_BP2 | SR_BP1 | SR_BP0;
+	int ret, status_old, status_new;
+	u8 mask = stm_get_bp_mask(nor);
+	u8 tb_mask = stm_get_tb_mask(nor);
 	u8 shift = ffs(mask) - 1, pow, val;
 	loff_t lock_len;
 	bool can_be_top = true, can_be_bottom = nor->flags & SNOR_F_HAS_SR_TB;
-	bool use_top;
+	bool use_top, handled;
+
+	ret = winbond_prepare_unlock(nor, ofs, len, &handled);
+	if (ret)
+		return ret;
+	if (handled)
+		return 0;
 
 	status_old = read_sr(nor);
 	if (status_old < 0)
@@ -1429,14 +1683,14 @@ static int stm_unlock(struct spi_nor *nor, loff_t ofs, uint64_t len)
 			return -EINVAL;
 	}
 
-	status_new = (status_old & ~mask & ~SR_TB) | val;
+	status_new = (status_old & ~mask & ~tb_mask) | val;
 
 	/* Don't protect status register if we're fully unlocked */
 	if (lock_len == 0)
 		status_new &= ~SR_SRWD;
 
 	if (!use_top)
-		status_new |= SR_TB;
+		status_new |= tb_mask;
 
 	/* Don't bother if they're the same */
 	if (status_new == status_old)
@@ -1446,7 +1700,7 @@ static int stm_unlock(struct spi_nor *nor, loff_t ofs, uint64_t len)
 	if ((status_new & mask) > (status_old & mask))
 		return -EINVAL;
 
-	return write_sr_and_check(nor, status_new, mask);
+	return write_sr_and_check(nor, status_new, mask | tb_mask);
 }
 
 /*
@@ -1454,19 +1708,46 @@ static int stm_unlock(struct spi_nor *nor, loff_t ofs, uint64_t len)
  * more info.
  *
  * Returns 1 if entire region is unlocked, 0 if any portion is locked, and
- * negative on errors.
+ * negative on errors. Winbond CMP/WPS protection read errors are treated as
+ * locked so callers do not proceed with an unknown protection state.
  */
 static int stm_is_unlocked(struct spi_nor *nor, loff_t ofs, uint64_t len)
 {
+	u8 sr2, sr3;
 	int status;
+	bool winbond_cmp;
+
+	/*
+	 * CMP inverts the SR1 BP/TB protection range. Do not report any
+	 * region as unlocked until the full-unlock path has cleared it.
+	 */
+	winbond_cmp = winbond_has_cmp(nor);
+	if (winbond_cmp) {
+		status = nor->read_reg(nor, SPINOR_OP_WINBOND_RDSR3, &sr3, 1);
+		if (status < 0)
+			return 0;
+		if (sr3 & WINBOND_SR3_WPS) {
+			/* Do not report unlocked without the part's lock geometry. */
+			if (!winbond_has_wps(nor))
+				return 0;
+
+			status = winbond_wps_is_unlocked(nor, ofs, len);
+			return status < 0 ? 0 : status;
+		}
+
+		status = nor->read_reg(nor, SPINOR_OP_WINBOND_RDSR2, &sr2, 1);
+		if (status < 0)
+			return 0;
+		if (sr2 & WINBOND_SR2_CMP)
+			return 0;
+	}
 
 	status = read_sr(nor);
 	if (status < 0)
-		return status;
-
+		return winbond_cmp ? 0 : status;
 	return stm_is_unlocked_sr(nor, ofs, len, status);
 }
-#endif /* CONFIG_SPI_FLASH_STMICRO */
+#endif /* CONFIG_SPI_FLASH_STMICRO || CONFIG_SPI_FLASH_SST || CONFIG_SPI_FLASH_WINBOND */
 
 static const struct flash_info *spi_nor_read_id(struct spi_nor *nor)
 {
@@ -4313,7 +4594,8 @@ int spi_nor_scan(struct spi_nor *nor)
 	mtd->_read = spi_nor_read;
 	mtd->_write = spi_nor_write;
 
-#if defined(CONFIG_SPI_FLASH_STMICRO) || defined(CONFIG_SPI_FLASH_SST)
+#if defined(CONFIG_SPI_FLASH_STMICRO) || defined(CONFIG_SPI_FLASH_SST) || \
+	defined(CONFIG_SPI_FLASH_WINBOND)
 	/* NOR protection support for STmicro/Micron chips and similar */
 	if (JEDEC_MFR(info) == SNOR_MFR_ST ||
 	    JEDEC_MFR(info) == SNOR_MFR_MICRON ||

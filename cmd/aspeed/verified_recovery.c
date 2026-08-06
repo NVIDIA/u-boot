@@ -932,6 +932,49 @@ out:
 	return ret;
 }
 
+static int unlock_recovery_flash(int chip_select)
+{
+	struct spi_flash *flash;
+	int ret;
+
+	flash = spi_flash_probe(RECOVERY_SPI_BUS, chip_select,
+				RECOVERY_SPI_SPEED, SPI_MODE_0);
+	if (!flash) {
+		printf("Recovery: failed to probe SPI %d:%d\n",
+		       RECOVERY_SPI_BUS, chip_select);
+		return -ENODEV;
+	}
+
+	if (flash->size < RECOVERY_FULL_FLASH_SIZE) {
+		printf("Recovery: SPI flash is too small for persistent storage\n");
+		ret = -ENOSPC;
+		goto out;
+	}
+
+	/*
+	 * Some supported flashes have no U-Boot lock-control implementation.
+	 * Recovery has historically programmed those parts directly, so lack of
+	 * optional protection control must not block USB/UART recovery.
+	 *
+	 * Check the callbacks directly: -EOPNOTSUPP from spi_flash_protect() can
+	 * also come from an implemented unlock callback and must remain fatal.
+	 */
+	if (!flash->flash_lock || !flash->flash_unlock) {
+		printf("Recovery: SPI %d:%d has no lock-control support; continuing\n",
+		       RECOVERY_SPI_BUS, chip_select);
+		ret = 0;
+	} else {
+		ret = spi_flash_protect(flash, 0, flash->size, false);
+	}
+	if (ret) {
+		printf("Recovery: failed to unlock SPI %d:%d: %d\n",
+		       RECOVERY_SPI_BUS, chip_select, ret);
+	}
+out:
+	spi_flash_free(flash);
+	return ret;
+}
+
 static int snapshot_fw_logs(int chip_select, void *buf)
 {
 	struct spi_flash *flash;
@@ -1010,6 +1053,12 @@ static int verify_and_program_candidate(int target, const void *candidate)
 	int ret;
 	int chip_select;
 
+	/*
+	 * Recovery intentionally does not re-lock flash after programming. The
+	 * successfully booted image owns restoring write protection once it has
+	 * completed its normal initialization.
+	 */
+
 	if (target < 0 || target > RECOVERY_TARGET_BOTH)
 		return -EINVAL;
 
@@ -1017,6 +1066,19 @@ static int verify_and_program_candidate(int target, const void *candidate)
 	ret = verify_candidate(candidate);
 	if (ret)
 		return ret;
+
+	/*
+	 * Recovery boards are expected to populate both CS0 and CS1. Both devices
+	 * are erased below, so fully unlock each flash, where lock control is
+	 * supported, before any persistent state is modified. A missing device is
+	 * therefore fatal rather than treated as an optional slot. A full-device
+	 * request also clears Winbond CMP protection when present.
+	 */
+	for (chip_select = 0; chip_select <= 1; chip_select++) {
+		ret = unlock_recovery_flash(chip_select);
+		if (ret)
+			return ret;
+	}
 
 	/*
 	 * Clear recovery-sensitive persistent state on both devices, matching

@@ -429,6 +429,11 @@ const struct flash_info spi_nor_ids[] = {
 #endif
 #ifdef CONFIG_SPI_FLASH_WINBOND		/* WINBOND */
 	/* Winbond -- w25x "blocks" are 64K, "sectors" are 4KiB */
+	/*
+	 * SPI_NOR_4BIT_BP and SPI_NOR_TB_SR_BIT6 are validated below only for
+	 * W25Q512NW. Audit W25Q256FW, W25Q256JW, and W25Q256JWM datasheets before
+	 * changing their ordinary SPI_NOR_HAS_TB layout declarations.
+	 */
 	{ INFO("w25p80", 0xef2014, 0x0,	64 * 1024,    16, 0) },
 	{ INFO("w25p16", 0xef2015, 0x0,	64 * 1024,    32, 0) },
 	{ INFO("w25p32", 0xef2016, 0x0,	64 * 1024,    64, 0) },
@@ -517,17 +522,20 @@ const struct flash_info spi_nor_ids[] = {
 	{
 		INFO("w25q512nwq", 0xef6020, 0, 64 * 1024, 1024,
 			SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ |
-			SPI_NOR_HAS_LOCK | SPI_NOR_HAS_TB)
+			SPI_NOR_HAS_LOCK | SPI_NOR_HAS_TB | SPI_NOR_4BIT_BP |
+			SPI_NOR_TB_SR_BIT6 | SPI_NOR_HAS_WPS)
 	},
 	{
 		INFO("w25q512nwiq", 0xef6021, 0, 64 * 1024, 1024,
 		     SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ |
-		     SPI_NOR_HAS_LOCK | SPI_NOR_HAS_TB)
+		     SPI_NOR_HAS_LOCK | SPI_NOR_HAS_TB | SPI_NOR_4BIT_BP |
+		     SPI_NOR_TB_SR_BIT6 | SPI_NOR_HAS_WPS)
 	},
 	{
 		INFO("w25q512nwm", 0xef8020, 0, 64 * 1024, 1024,
 			SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ |
-			SPI_NOR_HAS_LOCK | SPI_NOR_HAS_TB)
+			SPI_NOR_HAS_LOCK | SPI_NOR_HAS_TB | SPI_NOR_4BIT_BP |
+			SPI_NOR_TB_SR_BIT6 | SPI_NOR_HAS_WPS)
 	},
 	{
 		INFO("w25q512jvq", 0xef4020, 0, 64 * 1024, 1024,

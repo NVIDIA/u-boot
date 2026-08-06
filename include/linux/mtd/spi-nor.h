@@ -46,6 +46,10 @@
 #define SPINOR_OP_WRSR		0x01	/* Write status register 1 byte */
 #define SPINOR_OP_RDSR2		0x3f	/* Read status register 2 */
 #define SPINOR_OP_WRSR2		0x3e	/* Write status register 2 */
+#define SPINOR_OP_WINBOND_RDSR2	0x35	/* Read status register 2 */
+#define SPINOR_OP_WINBOND_RDSR3	0x15	/* Read status register 3 */
+#define SPINOR_OP_WINBOND_RDBLOCKLOCK	0x3d	/* Read block lock */
+#define SPINOR_OP_WINBOND_GBULK	0x98	/* Global block unlock */
 #define SPINOR_OP_READ		0x03	/* Read data bytes (low frequency) */
 #define SPINOR_OP_READ_FAST	0x0b	/* Read data bytes (high frequency) */
 #define SPINOR_OP_READ_1_1_2	0x3b	/* Read data bytes (Dual Output SPI) */
@@ -167,8 +171,15 @@
 #define SR_BP0			BIT(2)	/* Block protect 0 */
 #define SR_BP1			BIT(3)	/* Block protect 1 */
 #define SR_BP2			BIT(4)	/* Block protect 2 */
-#define SR_TB			BIT(5)	/* Top/Bottom protect */
+#define SR_BP3			BIT(5)	/* Block protect 3 */
+#define SR_BP3_BIT6		BIT(6)	/* Block protect 3, alternate layout */
+#define SR_TB_BIT5		BIT(5)	/* Top/Bottom protect, conventional */
+#define SR_TB_BIT6		BIT(6)	/* Top/Bottom protect, alternate layout */
+#define SR_TB			SR_TB_BIT5
 #define SR_SRWD			BIT(7)	/* SR write protect */
+#define WINBOND_SR2_CMP	BIT(6)	/* Complement protect */
+#define WINBOND_SR3_WPS	BIT(2)	/* Write protect selection */
+#define WINBOND_BLOCK_LOCKED	BIT(0)	/* Individual block lock status */
 /* Spansion/Cypress specific status bits */
 #define SR_E_ERR		BIT(5)
 #define SR_P_ERR		BIT(6)
