@@ -1127,6 +1127,41 @@ endchoice
 
 endif # VPL_BLOBLIST
 
+config NVIDIA_FRU
+	bool "NVIDIA FRU EEPROM support"
+	depends on DM_I2C && I2C_EEPROM && OF_CONTROL
+	default n
+	help
+	  Enables NVIDIA/Mellanox FRU EEPROM parsing with automatic MAC address
+	  initialization during boot. MAC addresses are extracted from OEM
+	  MultiRecord area and set as ethNaddr environment variables based on
+	  device tree mac-map property.
+
+	  Supports NVIDIA/Mellanox IANA-formatted FRU EEPROMs. Future extensible
+	  for serial numbers, part numbers, and other FRU data.
+
+config NVIDIA_FRU_MAX_SIZE
+	int "Maximum expected NVIDIA FRU size for validation"
+	depends on NVIDIA_FRU
+	default 256
+	help
+	  Maximum expected NVIDIA FRU EEPROM size (in bytes) used for validation
+	  during FRU header parsing. This helps detect corrupted FRU data.
+	  Typical values: 256-2048 bytes depending on EEPROM size.
+
+config NVIDIA_FRU_WARN_ON_CORRUPTION
+	bool "Warn only on NVIDIA FRU checksum failures"
+	depends on NVIDIA_FRU
+	default n
+	help
+	  When enabled, NVIDIA FRU checksum failures will only generate warnings
+	  instead of aborting the parsing operation. This allows recovery
+	  of partial FRU data even when checksums are corrupted.
+
+	  Useful for debugging corrupted NVIDIA/Mellanox FRU EEPROMs or when
+	  working with devices that have known checksum issues but still
+	  contain recoverable data.
+
 endmenu
 
 source "common/spl/Kconfig"

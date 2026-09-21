@@ -37,6 +37,7 @@
 #include <ide.h>
 #include <init.h>
 #include <initcall.h>
+#include <nvidia_fru.h>
 #include <kgdb.h>
 #include <irq_func.h>
 #include <malloc.h>
@@ -464,6 +465,16 @@ static int initr_env(void)
 	return 0;
 }
 
+#if CONFIG_IS_ENABLED(NVIDIA_FRU)
+static int initr_nvidia_fru(void)
+{
+	puts("Reading NVIDIA FRU EEPROM...\n");
+	nvidia_fru_parse();
+
+	return 0;
+}
+#endif
+
 #ifdef CONFIG_SYS_MALLOC_BOOTPARAMS
 static int initr_malloc_bootparams(void)
 {
@@ -728,6 +739,9 @@ static init_fnc_t init_sequence_r[] = {
 	api_init,
 #endif
 	console_init_r,		/* fully init console as a device */
+#if CONFIG_IS_ENABLED(NVIDIA_FRU)
+	initr_nvidia_fru,
+#endif
 #ifdef CONFIG_DISPLAY_BOARDINFO_LATE
 	console_announce_r,
 	show_board_info,

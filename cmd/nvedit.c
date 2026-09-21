@@ -295,6 +295,22 @@ int env_set(const char *varname, const char *varvalue)
 		return _do_env_set(0, 3, (char * const *)argv, H_PROGRAMMATIC);
 }
 
+int env_set_mac_force(const char *varname, const char *varvalue)
+{
+	const char * const argv[4] = { "setenv", varname, varvalue, NULL };
+	int env_flag;
+
+	if (!varname || !varvalue || !varvalue[0])
+		return -EINVAL;
+
+	if (!(gd->flags & GD_FLG_ENV_READY))
+		return -EPERM;
+
+	env_flag = env_get(varname) ? H_PROGRAMMATIC | H_FORCE : H_PROGRAMMATIC;
+
+	return _do_env_set(0, 3, (char * const *)argv, env_flag);
+}
+
 #ifndef CONFIG_SPL_BUILD
 static int do_env_set(struct cmd_tbl *cmdtp, int flag, int argc,
 		      char *const argv[])

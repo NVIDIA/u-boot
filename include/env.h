@@ -153,6 +153,18 @@ bool env_get_autostart(void);
 int env_set(const char *varname, const char *value);
 
 /**
+ * env_set_mac_force() - set a MAC-address environment variable
+ *
+ * This bypasses the environment callback that normally prevents an existing
+ * MAC address from being overwritten.
+ *
+ * @varname: MAC-address variable to set
+ * @value: MAC address string
+ * Return: 0 if OK, negative error code on failure
+ */
+int env_set_mac_force(const char *varname, const char *value);
+
+/**
  * env_get_ulong() - Return an environment variable as an integer value
  *
  * Most U-Boot environment variables store hex values. For those which store
