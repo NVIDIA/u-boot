@@ -1213,3 +1213,20 @@ config SPL_BMP
 	depends on SPL_VIDEO
 	help
 	  Enable bmp functions to display bmp image and get bmp info at SPL.
+
+config U_BOOT_FACTORY_RESET
+	bool "Reset the U-Boot environment on factory reset"
+	default n
+	help
+	  When openbmconce is "factory-reset", restore the default
+	  environment, keep openbmconce set for Linux, and save it.
+
+config U_BOOT_FACTORY_RESET_GPIO
+	bool "Also trigger factory reset from a GPIO button"
+	default n
+	depends on U_BOOT_FACTORY_RESET && DM_GPIO && OF_CONTROL
+	help
+	  During boot, read the factory-reset button from the device tree.
+	  The node is /gpio-keys/factory-reset with a "gpios" property.
+	  A legacy /factory-reset-button node with "factory-reset-gpio"
+	  is also accepted. GPIO_ACTIVE_LOW selects the pressed level.

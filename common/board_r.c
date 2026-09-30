@@ -440,6 +440,112 @@ static int should_load_env(void)
 	return 1;
 }
 
+#if IS_ENABLED(CONFIG_U_BOOT_FACTORY_RESET_GPIO)
+/**
+ * is_factory_reset_gpio_pressed() - Check if factory reset GPIO is pressed
+ *
+ * Reads the GPIO from the device tree. Supports:
+ * 1. gpio-keys: /gpio-keys/factory-reset, property "gpios"
+ * 2. Legacy: /factory-reset-button, property "factory-reset-gpio"
+ *
+ * Return: true if the button is pressed, false otherwise.
+ */
+static bool is_factory_reset_gpio_pressed(void)
+{
+	struct gpio_desc rst;
+	ofnode node;
+	int ret, gpio_value;
+
+	node = ofnode_path("/gpio-keys/factory-reset");
+	if (ofnode_valid(node)) {
+		ret = gpio_request_by_name_nodev(node, "gpios", 0, &rst,
+						 GPIOD_IS_IN);
+	} else {
+		node = ofnode_path("/factory-reset-button");
+		if (!ofnode_valid(node)) {
+			printf("Warning: factory-reset GPIO node not found\n");
+			return false;
+		}
+		ret = gpio_request_by_name_nodev(node, "factory-reset-gpio",
+						 0, &rst, GPIOD_IS_IN);
+	}
+	if (ret) {
+		printf("Warning: Could not get factory reset GPIO: %d\n", ret);
+		return false;
+	}
+
+	gpio_value = dm_gpio_get_value(&rst);
+	dm_gpio_free(rst.dev, &rst);
+
+	if (gpio_value < 0) {
+		printf("Warning: Failed to read factory reset GPIO: %d\n",
+		       gpio_value);
+		return false;
+	}
+
+	/*
+	 * Polarity comes from GPIO_ACTIVE_LOW / GPIO_ACTIVE_HIGH in the DTS.
+	 * dm_gpio_get_value() returns the logical value: non-zero means pressed.
+	 */
+	if (gpio_value) {
+		printf("Factory reset requested via GPIO button\n");
+		return true;
+	}
+
+	return false;
+}
+#endif
+
+#if IS_ENABLED(CONFIG_U_BOOT_FACTORY_RESET)
+/**
+ * is_factory_reset_env_requested() - Check openbmconce for factory reset
+ *
+ * Return: true if openbmconce is "factory-reset".
+ */
+static bool is_factory_reset_env_requested(void)
+{
+	char *factory_reset_status = env_get("openbmconce");
+
+	if (factory_reset_status &&
+	    !strcmp(factory_reset_status, "factory-reset")) {
+		printf("Factory reset requested via environment variable\n");
+		return true;
+	}
+
+	return false;
+}
+
+/**
+ * handle_factory_reset() - Reset the environment when factory reset is asked
+ *
+ * Triggers are openbmconce=factory-reset, and the GPIO button when
+ * CONFIG_U_BOOT_FACTORY_RESET_GPIO is set. The environment returns to its
+ * defaults and openbmconce stays set so Linux can finish the reset.
+ */
+static void handle_factory_reset(void)
+{
+	bool do_factory_reset = is_factory_reset_env_requested();
+
+#if IS_ENABLED(CONFIG_U_BOOT_FACTORY_RESET_GPIO)
+	if (!do_factory_reset)
+		do_factory_reset = is_factory_reset_gpio_pressed();
+#endif
+
+	if (!do_factory_reset)
+		return;
+
+	env_set_default("factory reset requested", 0);
+	if (env_set("openbmconce", "factory-reset"))
+		printf("failed to set openbmconce for factory reset\n");
+	if (env_set("openbmclog", "factory-reset"))
+		printf("failed to set openbmclog for factory reset\n");
+	if (env_save())
+		printf("failed to save factory reset environment\n");
+	else
+		printf("u-boot factory reset succeeded\n");
+}
+#endif
+
 static int initr_env(void)
 {
 	/* initialize environment */
@@ -447,6 +553,10 @@ static int initr_env(void)
 		env_relocate();
 	else
 		env_set_default(NULL, 0);
+
+#if IS_ENABLED(CONFIG_U_BOOT_FACTORY_RESET)
+	handle_factory_reset();
+#endif
 
 	env_import_fdt();
 
