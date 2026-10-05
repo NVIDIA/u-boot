@@ -196,6 +196,9 @@ static void dnload_request_flush(struct usb_ep *ep, struct usb_request *req)
 
 static inline int dfu_get_manifest_timeout(struct dfu_entity *dfu)
 {
+	if (dfu_manifest_poll() != DFU_MANIFEST_IDLE)
+		return dfu_manifest_poll_interval();
+
 	return dfu->poll_timeout ? dfu->poll_timeout(dfu) :
 		DFU_MANIFEST_POLL_TIMEOUT;
 }
@@ -514,15 +517,31 @@ static int state_dfu_manifest(struct f_dfu *f_dfu,
 			      struct usb_gadget *gadget,
 			      struct usb_request *req)
 {
+	enum dfu_manifest_result result;
 	int value = 0;
 
 	switch (ctrl->bRequest) {
 	case USB_REQ_DFU_GETSTATUS:
-		/* We're MainfestationTolerant */
-		f_dfu->dfu_state = DFU_STATE_dfuIDLE;
-		value = handle_getstatus(req);
-		f_dfu->blk_seq_num = 0;
-		puts("DOWNLOAD ... OK\nCtrl+C to exit ...\n");
+		result = dfu_manifest_poll();
+		switch (result) {
+		case DFU_MANIFEST_BUSY:
+			value = handle_getstatus(req);
+			break;
+		case DFU_MANIFEST_FAILED:
+			f_dfu->dfu_status = dfu_manifest_status();
+			f_dfu->dfu_state = DFU_STATE_dfuERROR;
+			value = handle_getstatus(req);
+			break;
+		case DFU_MANIFEST_DONE:
+		case DFU_MANIFEST_IDLE:
+			/* We're ManifestationTolerant */
+			f_dfu->dfu_status = DFU_STATUS_OK;
+			f_dfu->dfu_state = DFU_STATE_dfuIDLE;
+			value = handle_getstatus(req);
+			f_dfu->blk_seq_num = 0;
+			puts("DOWNLOAD ... OK\nCtrl+C to exit ...\n");
+			break;
+		}
 		break;
 	case USB_REQ_DFU_GETSTATE:
 		value = handle_getstate(req);
@@ -647,6 +666,9 @@ dfu_handle(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
 			value = min(len, (u16) sizeof(dfu_func));
 			memcpy(req->buf, &dfu_func, value);
 		}
+	} else if (ctrl->bRequest == USB_REQ_DFU_DNLOAD &&
+		   dfu_manifest_poll() == DFU_MANIFEST_BUSY) {
+		value = RET_STALL;
 	} else /* DFU specific request */
 		value = dfu_state[f_dfu->dfu_state] (f_dfu, ctrl, gadget, req);
 
@@ -825,6 +847,9 @@ static int dfu_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
 	struct f_dfu *f_dfu = func_to_dfu(f);
 
 	debug("%s: intf:%d alt:%d\n", __func__, intf, alt);
+
+	if (dfu_manifest_poll() == DFU_MANIFEST_BUSY)
+		return -EBUSY;
 
 	f_dfu->altsetting = alt;
 	f_dfu->dfu_state = DFU_STATE_dfuIDLE;

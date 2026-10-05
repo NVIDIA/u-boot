@@ -27,6 +27,44 @@ static unsigned long dfu_timeout = 0;
 #endif
 
 bool dfu_reinit_needed = false;
+static bool dfu_manifest_error;
+static u8 dfu_manifest_error_status = DFU_STATUS_errUNKNOWN;
+
+__weak void dfu_manifest_step(void)
+{
+}
+
+__weak enum dfu_manifest_result dfu_manifest_poll(void)
+{
+	return dfu_manifest_error ? DFU_MANIFEST_FAILED : DFU_MANIFEST_IDLE;
+}
+
+__weak u8 dfu_manifest_status(void)
+{
+	return dfu_manifest_error_status;
+}
+
+__weak unsigned int dfu_manifest_poll_interval(void)
+{
+	return 1000;
+}
+
+void dfu_manifest_set_error(u8 status)
+{
+	dfu_manifest_error_status = status;
+	dfu_manifest_error = true;
+}
+
+void dfu_manifest_clear_error(void)
+{
+	dfu_manifest_error_status = DFU_STATUS_errUNKNOWN;
+	dfu_manifest_error = false;
+}
+
+bool dfu_manifest_error_pending(void)
+{
+	return dfu_manifest_error;
+}
 
 /*
  * The purpose of the dfu_flush_callback() function is to
@@ -152,6 +190,7 @@ int dfu_init_env_entities(char *interface, char *devstr)
 	int ret = 0;
 
 	dfu_reinit_needed = false;
+	dfu_manifest_clear_error();
 
 #ifdef CONFIG_SET_DFU_ALT_INFO
 	set_dfu_alt_info(interface, devstr);

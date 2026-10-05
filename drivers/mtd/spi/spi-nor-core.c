@@ -30,6 +30,7 @@
 #include <mtd/cfi_flash.h>
 #include <spi-mem.h>
 #include <spi.h>
+#include <aspeed_recovery_flash.h>
 
 #include "sf_internal.h"
 
@@ -43,6 +44,54 @@
 #define HZ					CONFIG_SYS_HZ
 
 #define DEFAULT_READY_WAIT_JIFFIES		(40UL * HZ)
+
+static struct spi_nor *mtd_to_spi_nor(struct mtd_info *mtd);
+
+static bool ast2700_protected_range_overlaps(u64 start, u64 end,
+					     u64 protected_start,
+					     u64 protected_size)
+{
+	return start < protected_start + protected_size &&
+	       protected_start < end;
+}
+
+static int ast2700_check_protected_region(struct mtd_info *mtd, u64 offset,
+					  u64 len, bool erase)
+{
+	u64 end;
+
+	if (!IS_ENABLED(CONFIG_SPI_FLASH_AST2700_PROTECTED_REGIONS) ||
+	    mtd->size != AST2700_RECOVERY_FLASH_SIZE || !len)
+		return 0;
+
+#if CONFIG_IS_ENABLED(DM_SPI)
+	if (!ofnode_read_bool(dev_ofnode(mtd_to_spi_nor(mtd)->spi->dev),
+			      "aspeed,recovery-flash"))
+		return 0;
+#else
+	return 0;
+#endif
+
+	end = offset + len;
+	if (end < offset)
+		return -EINVAL;
+
+	if (erase) {
+		offset = round_down(offset,
+				    AST2700_PQ_CERT_ERASE_UNIT_SIZE);
+		end = ALIGN(end, AST2700_PQ_CERT_ERASE_UNIT_SIZE);
+	}
+
+	if (!ast2700_protected_range_overlaps(offset, end,
+					      AST2700_PQ_CERT_OFFSET,
+					      AST2700_PQ_CERT_SIZE))
+		return 0;
+
+	printf("SPI flash policy: %s overlaps protected AST2700 PQ certificate %s\n",
+	       erase ? "erase" : "write",
+	       erase ? "allocation" : "region");
+	return -EPERM;
+}
 
 #define ROUND_UP_TO(x, y)	(((x) + (y) - 1) / (y) * (y))
 
@@ -976,6 +1025,11 @@ static int spi_nor_erase(struct mtd_info *mtd, struct erase_info *instr)
 
 	dev_dbg(nor->dev, "at 0x%llx, len %lld\n", (long long)instr->addr,
 		(long long)instr->len);
+
+	ret = ast2700_check_protected_region(mtd, instr->addr, instr->len,
+					     true);
+	if (ret)
+		goto err;
 
 	div_u64_rem(instr->len, mtd->erasesize, &rem);
 	if (rem) {
@@ -2102,6 +2156,10 @@ static int spi_nor_write(struct mtd_info *mtd, loff_t to, size_t len,
 	struct spi_nor *nor = mtd_to_spi_nor(mtd);
 	size_t page_offset, page_remain, i;
 	ssize_t ret;
+
+	ret = ast2700_check_protected_region(mtd, to, len, false);
+	if (ret)
+		return ret;
 
 #ifdef CONFIG_SPI_FLASH_SST
 	/* sst nor chips use AAI word program */

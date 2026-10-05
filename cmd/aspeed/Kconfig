@@ -65,7 +65,7 @@ config CMD_ASPEED_MBOX
 config CMD_ASPEED_VERIFIED_RECOVERY
 	bool "Verified AST2700 SPI recovery"
 	depends on ASPEED_AST2700
-	depends on CMD_DFU && DFU_OVER_USB && CMD_SF
+	depends on CMD_DFU && DFU_OVER_USB
 	select DFU_RAM
 	select SHA384
 	help

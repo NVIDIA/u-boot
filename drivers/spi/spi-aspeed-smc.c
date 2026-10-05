@@ -1314,8 +1314,9 @@ static int aspeed_spi_dirmap_create(struct spi_mem_dirmap_desc *desc)
 			hclk_div = info->get_clk_setting(bus, slave_plat->max_hz);
 
 			for (i = 0; i < CMD_MODE_MAX; i++) {
-				priv->flashes[i].cmd_mode[i] &=
-					~(info->clk_ctrl_mask) | hclk_div;
+				priv->flashes[cs].cmd_mode[i] &=
+					~info->clk_ctrl_mask;
+				priv->flashes[cs].cmd_mode[i] |= hclk_div;
 			}
 		} else {
 			aspeed_spi_do_calibration(dev);

@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: GPL-2.0+ */
+#ifndef __ASPEED_RECOVERY_FLASH_H
+#define __ASPEED_RECOVERY_FLASH_H
+
+#include <linux/sizes.h>
+
+#define AST2700_RECOVERY_FLASH_SIZE		SZ_64M
+#define AST2700_PQ_CERT_OFFSET			0x03fb0000U
+#define AST2700_PQ_CERT_SIZE			0x00008000U
+#define AST2700_PQ_CERT_ERASE_UNIT_SIZE		SZ_64K
+
+#endif

@@ -20,9 +20,14 @@
 #include <usb.h>
 #include <net.h>
 
+#define DFU_DETACH_DRAIN_ITERATIONS	10000
+#define DFU_MANIFEST_ERROR_GRACE_MS	5000
+
 int run_usb_dnl_gadget(int usbctrl_index, char *usb_dnl_gadget)
 {
 	bool dfu_reset = false;
+	bool manifest_error_reported = false;
+	ulong manifest_error_start = 0;
 	int ret, i = 0;
 
 	ret = usb_gadget_initialize(usbctrl_index);
@@ -48,7 +53,8 @@ int run_usb_dnl_gadget(int usbctrl_index, char *usb_dnl_gadget)
 			 * which indicates that -R switch has been passed to
 			 * dfu-util. In this case reboot the device
 			 */
-			if (dfu_usb_get_reset()) {
+			if (dfu_usb_get_reset() &&
+			    dfu_manifest_poll() != DFU_MANIFEST_BUSY) {
 				dfu_reset = true;
 				goto exit;
 			}
@@ -58,11 +64,12 @@ int run_usb_dnl_gadget(int usbctrl_index, char *usb_dnl_gadget)
 			 * calls is necessary to assure correct transmission
 			 * completion with dfu-util
 			 */
-			if (++i == 10000)
+			if (dfu_manifest_poll() != DFU_MANIFEST_BUSY &&
+			    ++i == DFU_DETACH_DRAIN_ITERATIONS)
 				goto exit;
 		}
 
-		if (ctrlc())
+		if (ctrlc() && dfu_manifest_poll() != DFU_MANIFEST_BUSY)
 			goto exit;
 
 		if (dfu_get_defer_flush()) {
@@ -80,8 +87,12 @@ int run_usb_dnl_gadget(int usbctrl_index, char *usb_dnl_gadget)
 			ret = dfu_flush(dfu_get_defer_flush(), NULL, 0, 0);
 			dfu_set_defer_flush(NULL);
 			if (ret) {
-				pr_err("Deferred dfu_flush() failed!");
-				goto exit;
+				pr_err("Deferred dfu_flush() failed!\n");
+				if (dfu_manifest_poll() != DFU_MANIFEST_BUSY)
+					goto exit;
+				dfu_manifest_set_error(DFU_STATUS_errUNKNOWN);
+				manifest_error_start = get_timer(0);
+				manifest_error_reported = true;
 			}
 		}
 
@@ -93,16 +104,29 @@ int run_usb_dnl_gadget(int usbctrl_index, char *usb_dnl_gadget)
 
 			if (current_time > wait_time) {
 				debug("Inactivity timeout, abort DFU\n");
-				goto exit;
+				if (dfu_manifest_poll() != DFU_MANIFEST_BUSY)
+					goto exit;
 			}
 		}
 #endif
 
-		if (dfu_reinit_needed)
+		if (dfu_reinit_needed &&
+		    dfu_manifest_poll() != DFU_MANIFEST_BUSY)
 			goto exit;
 
 		schedule();
 		usb_gadget_handle_interrupts(usbctrl_index);
+		dfu_manifest_step();
+
+		/*
+		 * Keep the gadget alive long enough for the host to observe
+		 * dfuERROR after a deferred flush failure.
+		 */
+		if (manifest_error_reported &&
+		    get_timer(manifest_error_start) >
+		    DFU_MANIFEST_ERROR_GRACE_MS &&
+		    dfu_manifest_poll() != DFU_MANIFEST_BUSY)
+			goto exit;
 	}
 exit:
 	g_dnl_unregister();

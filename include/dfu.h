@@ -16,6 +16,23 @@
 #include <spi_flash.h>
 #include <linux/usb/composite.h>
 
+#define DFU_STATUS_OK			0x00
+#define DFU_STATUS_errTARGET		0x01
+#define DFU_STATUS_errFILE		0x02
+#define DFU_STATUS_errWRITE		0x03
+#define DFU_STATUS_errERASE		0x04
+#define DFU_STATUS_errCHECK_ERASED	0x05
+#define DFU_STATUS_errPROG		0x06
+#define DFU_STATUS_errVERIFY		0x07
+#define DFU_STATUS_errADDRESS		0x08
+#define DFU_STATUS_errNOTDONE		0x09
+#define DFU_STATUS_errFIRMWARE		0x0a
+#define DFU_STATUS_errVENDOR		0x0b
+#define DFU_STATUS_errUSBR		0x0c
+#define DFU_STATUS_errPOR		0x0d
+#define DFU_STATUS_errUNKNOWN		0x0e
+#define DFU_STATUS_errSTALLEDPKT	0x0f
+
 enum dfu_device_type {
 	DFU_DEV_MMC = 1,
 	DFU_DEV_ONENAND,
@@ -295,6 +312,46 @@ unsigned char *dfu_get_buf(struct dfu_entity *dfu);
 unsigned char *dfu_free_buf(void);
 unsigned long dfu_get_buf_size(void);
 bool dfu_usb_get_reset(void);
+
+enum dfu_manifest_result {
+	DFU_MANIFEST_IDLE = 0,
+	DFU_MANIFEST_BUSY,
+	DFU_MANIFEST_DONE,
+	DFU_MANIFEST_FAILED,
+};
+
+/**
+ * dfu_manifest_step() - advance deferred manifestation work
+ *
+ * Called from the USB download gadget's main loop. The weak default is a no-op,
+ * so ordinary DFU users retain their existing behaviour.
+ */
+void dfu_manifest_step(void);
+
+/**
+ * dfu_manifest_poll() - report deferred manifestation state
+ *
+ * Return: current manifestation result
+ */
+enum dfu_manifest_result dfu_manifest_poll(void);
+
+/**
+ * dfu_manifest_status() - report the DFU status for manifestation failure
+ *
+ * Return: a DFU_STATUS_* value
+ */
+u8 dfu_manifest_status(void);
+
+/**
+ * dfu_manifest_poll_interval() - manifestation host polling interval
+ *
+ * Return: polling interval in milliseconds
+ */
+unsigned int dfu_manifest_poll_interval(void);
+
+void dfu_manifest_set_error(u8 status);
+void dfu_manifest_clear_error(void);
+bool dfu_manifest_error_pending(void);
 
 #ifdef CONFIG_DFU_TIMEOUT
 unsigned long dfu_get_timeout(void);

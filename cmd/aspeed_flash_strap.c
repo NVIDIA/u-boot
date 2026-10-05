@@ -22,7 +22,9 @@
 #include <spi.h>
 #include <spi_flash.h>
 
+#ifdef CONFIG_CMD_SF
 static struct spi_flash *flash;
+#endif
 
 #define FLASH_STRAP_MAGIC	(0x50415254)
 #define FLASH_STRAP_SZ_ALG	((0x01 << 16) | (0x18))
@@ -374,6 +376,7 @@ struct flash_strap g_strap_info[] = {
 		   3,	15,	17,	0,	NULL),
 };
 
+#ifdef CONFIG_CMD_SF
 static int strap_spi_flash_probe(void)
 {
 	unsigned int bus = CONFIG_SF_DEFAULT_BUS;
@@ -486,6 +489,7 @@ static int do_strap_sf_update(uint8_t *buf)
 
 	return ret;
 }
+#endif
 
 static uint32_t strap_checksum_calc(uint32_t *buf, uint32_t len_dwd)
 {
@@ -583,6 +587,7 @@ static void do_strap_dump_info(void)
 	printf("------------------------------------------------------------------------------\n");
 }
 
+#ifdef CONFIG_CMD_SF
 static int do_strap_sf_read(void)
 {
 	int ret;
@@ -715,6 +720,7 @@ static int do_flash_strap_sf(struct cmd_tbl *cmdtp, int flag, int argc, char *co
 end:
 	return cmd_ret;
 }
+#endif
 
 static struct mmc *init_mmc_device(int dev, bool force_init)
 {
@@ -951,7 +957,9 @@ end:
 }
 
 static struct cmd_tbl cmd_flash_strap[] = {
+#ifdef CONFIG_CMD_SF
 	U_BOOT_CMD_MKENT(sf, 4, 0, do_flash_strap_sf, "", ""),
+#endif
 	U_BOOT_CMD_MKENT(mmc, 4, 0, do_flash_strap_mmc, "", ""),
 };
 

@@ -36,6 +36,13 @@ config SPI_FLASH
 
 	  If unsure, say N
 
+config SPI_FLASH_AST2700_PROTECTED_REGIONS
+	bool "Protect AST2700 recovery identity regions"
+	depends on ASPEED_AST2700 && SPI_FLASH
+	help
+	  Reject SPI NOR writes to the AST2700 PQ identity certificate and
+	  erases whose 64 KiB allocation unit overlaps it.
+
 config SF_DEFAULT_BUS
 	int "SPI Flash default bus identifier"
 	depends on SPI_FLASH || DM_SPI_FLASH

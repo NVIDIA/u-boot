@@ -13,6 +13,7 @@
 #include <mapmem.h>
 #include <spi.h>
 #include <spi_flash.h>
+#include <aspeed_recovery_flash.h>
 #include <u-boot/cptra_ipc.h>
 #include <u-boot/crc.h>
 
@@ -22,6 +23,8 @@
 #define RECOVERY_SPI_BUS		0
 #define RECOVERY_SPI_SPEED		20000000
 #define RECOVERY_READBACK_CHUNK		SZ_1M
+#define RECOVERY_UPDATE_BLOCK_SIZE	SZ_64K
+#define RECOVERY_UPDATE_BLOCK_COUNT	1011U
 #define RECOVERY_TARGET_BOTH		2
 #define RECOVERY_FW_LOG_OFFSET		0x03f30000U
 #define RECOVERY_FW_LOG_SIZE		0x00080000U
@@ -64,6 +67,9 @@
 #define RECOVERY_FW_ID_LAST		RECOVERY_FW_ID_CERT_STORE
 #define RECOVERY_IME_IGNORE_AUTH	BIT(2)
 #define RECOVERY_FMLC_VERSION		1U
+
+#define RECOVERY_RANGES_OVERLAP(_a, _as, _b, _bs) \
+	((_a) < (_b) + (_bs) && (_b) < (_a) + (_as))
 
 #define AUTHORIZE_IMAGE			0xdeadc0deU
 #define AUTHORIZE_SKIP_STASH		BIT(0)
@@ -195,12 +201,72 @@ struct recovery_metadata_hash {
 	u8 hash[48];
 } __packed;
 
+enum recovery_update_phase {
+	RECOVERY_UPDATE_COMPARE = 0,
+	RECOVERY_UPDATE_ERASE,
+	RECOVERY_UPDATE_PROGRAM,
+};
+
+struct recovery_update_state {
+	struct spi_flash *flash;
+	const u8 *candidate;
+	u8 *compare_buf;
+	u32 offset;
+	u32 program_offset;
+	u32 saved_erasesize;
+	u8 saved_erase_opcode;
+	bool erase_mode_set;
+	enum recovery_update_phase phase;
+	const char *failure_phase;
+	u8 dfu_status;
+	size_t skipped;
+	size_t program_without_ff_skip;
+	size_t programmed;
+	size_t candidate_pages;
+	size_t candidate_ff_pages;
+	ulong start_ms;
+	ulong compare_ms;
+	ulong erase_ms;
+	ulong program_ms;
+	ulong last_progress_ms;
+};
+
+enum recovery_phase {
+	RECOVERY_PHASE_IDLE = 0,
+	RECOVERY_PHASE_AUTH,
+	RECOVERY_PHASE_DIGEST,
+	RECOVERY_PHASE_UNLOCK,
+	RECOVERY_PHASE_ERASE_STATE,
+	RECOVERY_PHASE_PROGRAM,
+	RECOVERY_PHASE_READBACK,
+	RECOVERY_PHASE_DONE,
+	RECOVERY_PHASE_FAILED,
+};
+
 struct recovery_dfu_state {
 	bool active;
 	bool complete;
-	bool failed;
 	int chip_select;
 	u64 received;
+
+	enum recovery_phase phase;
+	int cur_cs;
+	const u8 *candidate;
+	struct spi_flash *flashes[2];
+	struct recovery_update_state *update;
+	struct hash_algo *hash_algo;
+	void *hash_ctx;
+	u8 *readback_buf;
+	u32 readback_offset;
+	u8 expected_digest[48];
+	u8 actual_digest[48];
+	bool digest_valid;
+	u8 dfu_status;
+	const char *failure_phase;
+	int result;
+	ulong total_start;
+	ulong phase_start;
+	ulong last_progress_ms;
 };
 
 static struct recovery_dfu_state recovery_dfu;
@@ -857,99 +923,37 @@ static int verify_candidate(const void *candidate)
 	return verify_firmware_images(candidate, &location);
 }
 
-static int hash_spi_flash(struct spi_flash *flash, u8 digest[48])
+static void recovery_print_timing(const char *phase, int chip_select,
+				  ulong start)
 {
-	struct hash_algo *algo;
-	void *ctx;
-	u8 *buf;
-	u32 offset;
-	int ret;
+	ulong elapsed = get_timer(start);
 
-	ret = hash_progressive_lookup_algo("sha384", &algo);
-	if (ret)
-		return ret;
-
-	ret = algo->hash_init(algo, &ctx);
-	if (ret)
-		return ret;
-
-	buf = memalign(ARCH_DMA_MINALIGN, RECOVERY_READBACK_CHUNK);
-	if (!buf)
-		return -ENOMEM;
-
-	for (offset = 0; offset < RECOVERY_FIRMWARE_SIZE;
-	     offset += RECOVERY_READBACK_CHUNK) {
-		u32 size = min_t(u32, RECOVERY_READBACK_CHUNK,
-				 RECOVERY_FIRMWARE_SIZE - offset);
-		bool last = offset + size == RECOVERY_FIRMWARE_SIZE;
-
-		ret = spi_flash_read(flash, offset, size, buf);
-		if (ret)
-			goto out;
-
-		ret = algo->hash_update(algo, ctx, buf, size, last);
-		if (ret)
-			goto out;
-
-		schedule();
-	}
-
-	ret = algo->hash_finish(algo, ctx, digest, 48);
-out:
-	free(buf);
-	return ret;
+	if (chip_select >= 0)
+		printf("Recovery timing: cs=%d phase=%s elapsed=%lu.%03lus\n",
+		       chip_select, phase, elapsed / 1000, elapsed % 1000);
+	else
+		printf("Recovery timing: phase=%s elapsed=%lu.%03lus\n",
+		       phase, elapsed / 1000, elapsed % 1000);
 }
 
-static int erase_recovery_state(int chip_select)
+static int erase_recovery_state(struct spi_flash *flash, int chip_select)
 {
-	struct spi_flash *flash;
 	int ret;
-
-	flash = spi_flash_probe(RECOVERY_SPI_BUS, chip_select,
-				RECOVERY_SPI_SPEED, SPI_MODE_0);
-	if (!flash) {
-		printf("Recovery: failed to probe SPI %d:%d\n",
-		       RECOVERY_SPI_BUS, chip_select);
-		return -ENODEV;
-	}
-
-	if (flash->size < RECOVERY_FULL_FLASH_SIZE) {
-		printf("Recovery: SPI flash is too small for persistent storage\n");
-		ret = -ENOSPC;
-		goto out;
-	}
 
 	printf("Recovery: erasing SPI %d:%d debug token and PDS\n",
 	       RECOVERY_SPI_BUS, chip_select);
 	ret = spi_flash_erase(flash, RECOVERY_DEBUG_TOKEN_OFFSET,
 			      RECOVERY_DEBUG_TOKEN_SIZE);
 	if (ret)
-		goto out;
+		return ret;
 
-	ret = spi_flash_erase(flash, RECOVERY_PDS_OFFSET, RECOVERY_PDS_SIZE);
-out:
-	spi_flash_free(flash);
-	return ret;
+	return spi_flash_erase(flash, RECOVERY_PDS_OFFSET,
+			       RECOVERY_PDS_SIZE);
 }
 
-static int unlock_recovery_flash(int chip_select)
+static int unlock_recovery_flash(struct spi_flash *flash, int chip_select)
 {
-	struct spi_flash *flash;
 	int ret;
-
-	flash = spi_flash_probe(RECOVERY_SPI_BUS, chip_select,
-				RECOVERY_SPI_SPEED, SPI_MODE_0);
-	if (!flash) {
-		printf("Recovery: failed to probe SPI %d:%d\n",
-		       RECOVERY_SPI_BUS, chip_select);
-		return -ENODEV;
-	}
-
-	if (flash->size < RECOVERY_FULL_FLASH_SIZE) {
-		printf("Recovery: SPI flash is too small for persistent storage\n");
-		ret = -ENOSPC;
-		goto out;
-	}
 
 	/*
 	 * Some supported flashes have no U-Boot lock-control implementation.
@@ -970,8 +974,6 @@ static int unlock_recovery_flash(int chip_select)
 		printf("Recovery: failed to unlock SPI %d:%d: %d\n",
 		       RECOVERY_SPI_BUS, chip_select, ret);
 	}
-out:
-	spi_flash_free(flash);
 	return ret;
 }
 
@@ -997,109 +999,628 @@ out:
 	return ret;
 }
 
-static int program_candidate(int chip_select, const void *candidate)
+/*
+ * Prepare a recovery-local 64 KiB erase mode. The flash remains configured
+ * for 4 KiB erase everywhere else, including erase_recovery_state().
+ */
+static int recovery_update_init(struct recovery_update_state *state,
+				struct spi_flash *flash,
+				const void *candidate)
 {
-	struct spi_flash *flash;
-	u8 expected[48];
-	u8 actual[48];
+	BUILD_BUG_ON(RECOVERY_FIRMWARE_SIZE % RECOVERY_UPDATE_BLOCK_SIZE);
+	BUILD_BUG_ON(RECOVERY_FIRMWARE_SIZE / RECOVERY_UPDATE_BLOCK_SIZE !=
+		     RECOVERY_UPDATE_BLOCK_COUNT);
+	BUILD_BUG_ON(RECOVERY_RANGES_OVERLAP(0, RECOVERY_FIRMWARE_SIZE,
+					     AST2700_PQ_CERT_OFFSET,
+					     AST2700_PQ_CERT_SIZE));
+	BUILD_BUG_ON(RECOVERY_RANGES_OVERLAP(RECOVERY_FW_LOG_OFFSET,
+					     RECOVERY_FW_LOG_SIZE,
+					     AST2700_PQ_CERT_OFFSET,
+					     AST2700_PQ_CERT_SIZE));
+	BUILD_BUG_ON(RECOVERY_RANGES_OVERLAP(RECOVERY_DEBUG_TOKEN_OFFSET,
+					     RECOVERY_DEBUG_TOKEN_SIZE,
+					     AST2700_PQ_CERT_OFFSET,
+					     AST2700_PQ_CERT_SIZE));
+	BUILD_BUG_ON(RECOVERY_RANGES_OVERLAP(RECOVERY_PDS_OFFSET,
+					     RECOVERY_PDS_SIZE,
+					     AST2700_PQ_CERT_OFFSET,
+					     AST2700_PQ_CERT_SIZE));
+
+	memset(state, 0, sizeof(*state));
+	state->flash = flash;
+	state->candidate = candidate;
+
+	if (!flash->page_size ||
+	    RECOVERY_UPDATE_BLOCK_SIZE % flash->page_size) {
+		printf("Recovery: unsupported SPI page size %u\n",
+		       flash->page_size);
+		return -EINVAL;
+	}
+
+	state->compare_buf = memalign(ARCH_DMA_MINALIGN,
+				      RECOVERY_UPDATE_BLOCK_SIZE);
+	if (!state->compare_buf)
+		return -ENOMEM;
+
+	state->saved_erase_opcode = flash->erase_opcode;
+	state->saved_erasesize = flash->mtd.erasesize;
+	flash->erase_opcode = SPINOR_OP_SE_4B;
+	flash->mtd.erasesize = RECOVERY_UPDATE_BLOCK_SIZE;
+	state->erase_mode_set = true;
+	state->start_ms = get_timer(0);
+	state->last_progress_ms = state->start_ms;
+
+	printf("Recovery: firmware updater erase size 64 KiB, opcode %#x",
+	       flash->erase_opcode);
+	printf(" (probe default %u KiB)\n",
+	       state->saved_erasesize / SZ_1K);
+
+	return 0;
+}
+
+static void recovery_update_cleanup(struct recovery_update_state *state)
+{
+	if (state->flash && state->erase_mode_set) {
+		state->flash->erase_opcode = state->saved_erase_opcode;
+		state->flash->mtd.erasesize = state->saved_erasesize;
+		state->erase_mode_set = false;
+	}
+	free(state->compare_buf);
+	state->compare_buf = NULL;
+}
+
+static int recovery_update_fail(struct recovery_update_state *state,
+				const char *phase, u8 dfu_status, int ret)
+{
+	state->failure_phase = phase;
+	state->dfu_status = dfu_status;
+	return ret;
+}
+
+static int recovery_update_advance_block(struct recovery_update_state *state)
+{
+	state->offset += RECOVERY_UPDATE_BLOCK_SIZE;
+	state->program_offset = 0;
+	state->phase = RECOVERY_UPDATE_COMPARE;
+	if (get_timer(state->last_progress_ms) >= 1000 ||
+	    state->offset == RECOVERY_FIRMWARE_SIZE) {
+		printf("Recovery: updating %u%%\n",
+		       (u32)((u64)state->offset * 100 /
+			     RECOVERY_FIRMWARE_SIZE));
+		state->last_progress_ms = get_timer(0);
+	}
+	schedule();
+
+	return state->offset == RECOVERY_FIRMWARE_SIZE ? 0 : -EINPROGRESS;
+}
+
+/*
+ * Process one bounded operation: compare one 64 KiB block, erase that block,
+ * or program at most one 4 KiB page group. Returning -EINPROGRESS means more
+ * work remains; zero means complete, and any other value is an operation
+ * failure. The erase itself may exceed the desired 100 ms gadget cadence
+ * because the flash cell latency cannot be subdivided.
+ */
+static int recovery_update_step(struct recovery_update_state *state)
+{
+	struct spi_flash *flash = state->flash;
+	const u8 *block = state->candidate + state->offset;
+	u32 program_end;
+	u32 page_offset;
+	ulong phase_start;
 	int ret;
 
-	ret = recovery_sha384(candidate, RECOVERY_FIRMWARE_SIZE, expected);
+	if (state->offset >= RECOVERY_FIRMWARE_SIZE)
+		return 0;
+
+	switch (state->phase) {
+	case RECOVERY_UPDATE_COMPARE:
+		phase_start = get_timer(0);
+		ret = spi_flash_read(flash, state->offset,
+				     RECOVERY_UPDATE_BLOCK_SIZE,
+				     state->compare_buf);
+		state->compare_ms += get_timer(phase_start);
+		if (ret)
+			return recovery_update_fail(state, "read-compare",
+						    DFU_STATUS_errFIRMWARE,
+						    ret);
+
+		for (page_offset = 0;
+		     page_offset < RECOVERY_UPDATE_BLOCK_SIZE;
+		     page_offset += flash->page_size) {
+			state->candidate_pages++;
+			if (!memchr_inv(block + page_offset, 0xff,
+					flash->page_size))
+				state->candidate_ff_pages++;
+		}
+
+		if (!memcmp(state->compare_buf, block,
+			    RECOVERY_UPDATE_BLOCK_SIZE)) {
+			state->skipped += RECOVERY_UPDATE_BLOCK_SIZE;
+			return recovery_update_advance_block(state);
+		}
+
+		state->program_without_ff_skip +=
+			RECOVERY_UPDATE_BLOCK_SIZE;
+		state->phase = RECOVERY_UPDATE_ERASE;
+		return -EINPROGRESS;
+
+	case RECOVERY_UPDATE_ERASE:
+		phase_start = get_timer(0);
+		ret = spi_flash_erase(flash, state->offset,
+				      RECOVERY_UPDATE_BLOCK_SIZE);
+		state->erase_ms += get_timer(phase_start);
+		if (ret)
+			return recovery_update_fail(state, "erase",
+						    DFU_STATUS_errERASE,
+						    ret);
+
+		state->phase = RECOVERY_UPDATE_PROGRAM;
+		return -EINPROGRESS;
+
+	case RECOVERY_UPDATE_PROGRAM:
+		program_end = min_t(u32, state->program_offset + SZ_4K,
+				    RECOVERY_UPDATE_BLOCK_SIZE);
+		phase_start = get_timer(0);
+		for (page_offset = state->program_offset;
+		     page_offset < program_end;
+		     page_offset += flash->page_size) {
+			const u8 *page = block + page_offset;
+
+			if (!memchr_inv(page, 0xff, flash->page_size))
+				continue;
+
+			ret = spi_flash_write(flash,
+					      state->offset + page_offset,
+					      flash->page_size, page);
+			if (ret) {
+				state->program_ms += get_timer(phase_start);
+				return recovery_update_fail(state, "program",
+							    DFU_STATUS_errWRITE,
+							    ret);
+			}
+			state->programmed += flash->page_size;
+		}
+		state->program_ms += get_timer(phase_start);
+		state->program_offset = program_end;
+		if (state->program_offset == RECOVERY_UPDATE_BLOCK_SIZE)
+			return recovery_update_advance_block(state);
+		schedule();
+		return -EINPROGRESS;
+	}
+
+	return recovery_update_fail(state, "program",
+				    DFU_STATUS_errFIRMWARE, -EINVAL);
+}
+
+static void recovery_update_report(const struct recovery_update_state *state)
+{
+	size_t changed = RECOVERY_FIRMWARE_SIZE - state->skipped;
+	ulong delta = get_timer(state->start_ms);
+	ulong speed = delta ?
+		(ulong)((u64)RECOVERY_FIRMWARE_SIZE * 1000 / delta) : 0;
+
+	printf("%zu bytes written, %zu bytes skipped", changed,
+	       state->skipped);
+	printf(" in %lu.%03lus, speed %lu B/s\n",
+	       delta / 1000, delta % 1000, speed);
+	printf("Recovery: candidate 0xFF page density %zu/%zu (%u.%02u%%)\n",
+	       state->candidate_ff_pages, state->candidate_pages,
+	       (u32)((u64)state->candidate_ff_pages * 10000 /
+		     state->candidate_pages) / 100,
+	       (u32)((u64)state->candidate_ff_pages * 10000 /
+		     state->candidate_pages) % 100);
+	printf("Recovery program bytes: without-0xFF-skip=%zu",
+	       state->program_without_ff_skip);
+	printf(" with-0xFF-skip=%zu saved=%zu\n", state->programmed,
+	       state->program_without_ff_skip - state->programmed);
+	printf("SPI update phases: read-compare=%lu.%03lus erase=%lu.%03lus",
+	       state->compare_ms / 1000, state->compare_ms % 1000,
+	       state->erase_ms / 1000, state->erase_ms % 1000);
+	printf(" program=%lu.%03lus\n",
+	       state->program_ms / 1000, state->program_ms % 1000);
+}
+
+static bool recovery_phase_terminal(enum recovery_phase phase)
+{
+	return phase == RECOVERY_PHASE_DONE || phase == RECOVERY_PHASE_FAILED;
+}
+
+static const char *recovery_target_name(int target)
+{
+	if (target == RECOVERY_TARGET_BOTH)
+		return "both";
+
+	return target == 0 ? "0" : "1";
+}
+
+static u8 recovery_auth_failure_status(int ret)
+{
+	switch (ret) {
+	case -EINVAL:
+	case -EBADMSG:
+	case -EKEYREJECTED:
+		return DFU_STATUS_errVERIFY;
+	default:
+		return DFU_STATUS_errFIRMWARE;
+	}
+}
+
+static void recovery_job_cleanup(struct recovery_dfu_state *state)
+{
+	int cs;
+
+	if (state->update) {
+		recovery_update_cleanup(state->update);
+		free(state->update);
+		state->update = NULL;
+	}
+	if (state->hash_ctx) {
+		state->hash_algo->hash_finish(state->hash_algo, state->hash_ctx,
+					      state->actual_digest,
+					      sizeof(state->actual_digest));
+		state->hash_ctx = NULL;
+	}
+	free(state->readback_buf);
+	state->readback_buf = NULL;
+	for (cs = 0; cs <= 1; cs++) {
+		if (state->flashes[cs]) {
+			spi_flash_free(state->flashes[cs]);
+			state->flashes[cs] = NULL;
+		}
+	}
+}
+
+static void recovery_job_finish(struct recovery_dfu_state *state, int ret)
+{
+	ulong elapsed;
+
+	if (recovery_phase_terminal(state->phase))
+		return;
+
+	state->result = ret;
+	state->phase = ret ? RECOVERY_PHASE_FAILED : RECOVERY_PHASE_DONE;
+	elapsed = get_timer(state->total_start);
+	if (ret) {
+		printf("RECOVERY: COMPLETE cs=%s result=FAIL phase=%s status=%#x "
+		       "elapsed=%lu.%03lus\n",
+		       recovery_target_name(state->chip_select),
+		       state->failure_phase, state->dfu_status,
+		       elapsed / 1000, elapsed % 1000);
+	} else {
+		printf("RECOVERY: COMPLETE cs=%s result=OK elapsed=%lu.%03lus\n",
+		       recovery_target_name(state->chip_select),
+		       elapsed / 1000, elapsed % 1000);
+	}
+	recovery_job_cleanup(state);
+}
+
+static void recovery_job_fail(struct recovery_dfu_state *state,
+			      const char *phase, u8 status, int ret)
+{
+	state->failure_phase = phase;
+	state->dfu_status = status;
+	recovery_job_finish(state, ret ? ret : -EIO);
+}
+
+static int recovery_job_start(struct recovery_dfu_state *state, int target,
+			      const void *candidate)
+{
+	if (target < 0 || target > RECOVERY_TARGET_BOTH || !candidate)
+		return -EINVAL;
+
+	state->chip_select = target;
+	state->candidate = candidate;
+	state->cur_cs = target == RECOVERY_TARGET_BOTH ? 0 : target;
+	state->phase = RECOVERY_PHASE_AUTH;
+	state->dfu_status = DFU_STATUS_OK;
+	state->failure_phase = "authenticate";
+	state->total_start = get_timer(0);
+	state->phase_start = state->total_start;
+	state->last_progress_ms = state->total_start;
+	printf("Recovery: authenticating candidate before SPI mutation\n");
+
+	return 0;
+}
+
+static int recovery_readback_init(struct recovery_dfu_state *state)
+{
+	int ret;
+
+	ret = hash_progressive_lookup_algo("sha384", &state->hash_algo);
+	if (ret)
+		return ret;
+	ret = state->hash_algo->hash_init(state->hash_algo, &state->hash_ctx);
 	if (ret)
 		return ret;
 
-	flash = spi_flash_probe(RECOVERY_SPI_BUS, chip_select,
-				RECOVERY_SPI_SPEED, SPI_MODE_0);
-	if (!flash) {
-		printf("Recovery: failed to probe SPI %d:%d\n",
-		       RECOVERY_SPI_BUS, chip_select);
-		return -ENODEV;
+	state->readback_buf = memalign(ARCH_DMA_MINALIGN,
+				       RECOVERY_READBACK_CHUNK);
+	if (!state->readback_buf) {
+		state->hash_algo->hash_finish(state->hash_algo, state->hash_ctx,
+					      state->actual_digest,
+					      sizeof(state->actual_digest));
+		state->hash_ctx = NULL;
+		return -ENOMEM;
 	}
-
-	if (flash->size < RECOVERY_FIRMWARE_SIZE) {
-		printf("Recovery: SPI flash is smaller than firmware region\n");
-		ret = -ENOSPC;
-		goto out;
-	}
-
-	printf("Recovery: updating SPI %d:%d firmware region\n",
-	       RECOVERY_SPI_BUS, chip_select);
-	ret = spi_flash_update(flash, 0, RECOVERY_FIRMWARE_SIZE, candidate);
-	if (ret)
-		goto out;
-
+	state->readback_offset = 0;
+	state->last_progress_ms = get_timer(0);
+	state->phase_start = state->last_progress_ms;
 	printf("Recovery: verifying SPI readback\n");
-	ret = hash_spi_flash(flash, actual);
-	if (ret)
-		goto out;
 
-	if (memcmp(expected, actual, sizeof(expected))) {
-		printf("Recovery: SPI readback digest mismatch\n");
-		ret = -EIO;
-		goto out;
+	return 0;
+}
+
+static void recovery_next_program_target(struct recovery_dfu_state *state)
+{
+	if (state->chip_select == RECOVERY_TARGET_BOTH && state->cur_cs == 0) {
+		state->cur_cs = 1;
+		state->phase = RECOVERY_PHASE_PROGRAM;
+		return;
 	}
 
-	printf("Recovery: SPI %d:%d programming and readback verified\n",
-	       RECOVERY_SPI_BUS, chip_select);
-out:
-	spi_flash_free(flash);
-	return ret;
+	recovery_job_finish(state, 0);
+}
+
+static void recovery_job_step(struct recovery_dfu_state *state)
+{
+	struct spi_flash *flash;
+	u32 size;
+	bool last;
+	int ret;
+
+	if (recovery_phase_terminal(state->phase) ||
+	    state->phase == RECOVERY_PHASE_IDLE)
+		return;
+
+	switch (state->phase) {
+	case RECOVERY_PHASE_AUTH:
+		state->failure_phase = "authenticate";
+		state->dfu_status = DFU_STATUS_errVERIFY;
+		state->phase_start = get_timer(0);
+		ret = verify_candidate(state->candidate);
+		recovery_print_timing("authenticate", -1, state->phase_start);
+		if (ret) {
+			state->dfu_status = recovery_auth_failure_status(ret);
+			recovery_job_finish(state, ret);
+			return;
+		}
+		state->phase = RECOVERY_PHASE_DIGEST;
+		return;
+
+	case RECOVERY_PHASE_DIGEST:
+		state->failure_phase = "candidate-sha";
+		state->dfu_status = DFU_STATUS_errFIRMWARE;
+		if (!state->hash_ctx) {
+			ret = hash_progressive_lookup_algo("sha384",
+							   &state->hash_algo);
+			if (ret) {
+				recovery_job_finish(state, ret);
+				return;
+			}
+			ret = state->hash_algo->hash_init(state->hash_algo,
+							  &state->hash_ctx);
+			if (ret) {
+				recovery_job_finish(state, ret);
+				return;
+			}
+			state->readback_offset = 0;
+			state->phase_start = get_timer(0);
+		}
+		size = min_t(u32, RECOVERY_READBACK_CHUNK,
+			     RECOVERY_FIRMWARE_SIZE - state->readback_offset);
+		last = state->readback_offset + size ==
+		       RECOVERY_FIRMWARE_SIZE;
+		ret = state->hash_algo->hash_update(
+			state->hash_algo, state->hash_ctx,
+			state->candidate + state->readback_offset, size, last);
+		if (ret) {
+			recovery_job_finish(state, ret);
+			return;
+		}
+		state->readback_offset += size;
+		if (!last)
+			return;
+		ret = state->hash_algo->hash_finish(state->hash_algo,
+						    state->hash_ctx,
+						    state->expected_digest,
+						    sizeof(state->expected_digest));
+		state->hash_ctx = NULL;
+		recovery_print_timing("candidate-sha", -1,
+				      state->phase_start);
+		if (ret) {
+			recovery_job_finish(state, ret);
+			return;
+		}
+		state->digest_valid = true;
+		state->cur_cs = state->chip_select == RECOVERY_TARGET_BOTH ?
+				0 : state->chip_select;
+		state->phase = RECOVERY_PHASE_UNLOCK;
+		return;
+
+	case RECOVERY_PHASE_UNLOCK:
+		state->failure_phase = "unlock";
+		state->dfu_status = DFU_STATUS_errTARGET;
+		state->phase_start = get_timer(0);
+		flash = spi_flash_probe(RECOVERY_SPI_BUS, state->cur_cs,
+					RECOVERY_SPI_SPEED, SPI_MODE_0);
+		state->flashes[state->cur_cs] = flash;
+		if (!flash) {
+			printf("Recovery: failed to probe SPI %d:%d\n",
+			       RECOVERY_SPI_BUS, state->cur_cs);
+			recovery_job_finish(state, -ENODEV);
+			return;
+		}
+		if (flash->size < RECOVERY_FULL_FLASH_SIZE) {
+			printf("Recovery: SPI flash is too small for recovery\n");
+			recovery_job_finish(state, -ENOSPC);
+			return;
+		}
+		ret = unlock_recovery_flash(flash, state->cur_cs);
+		recovery_print_timing("unlock", state->cur_cs,
+				      state->phase_start);
+		if (ret) {
+			recovery_job_finish(state, ret);
+			return;
+		}
+		if (state->chip_select == RECOVERY_TARGET_BOTH &&
+		    state->cur_cs == 0) {
+			state->cur_cs = 1;
+			return;
+		}
+		state->cur_cs = state->chip_select == RECOVERY_TARGET_BOTH ?
+				0 : state->chip_select;
+		state->phase = RECOVERY_PHASE_ERASE_STATE;
+		return;
+
+	case RECOVERY_PHASE_ERASE_STATE:
+		state->failure_phase = "erase-state";
+		state->dfu_status = DFU_STATUS_errERASE;
+		state->phase_start = get_timer(0);
+		ret = erase_recovery_state(state->flashes[state->cur_cs],
+					   state->cur_cs);
+		recovery_print_timing("erase-state", state->cur_cs,
+				      state->phase_start);
+		if (ret) {
+			recovery_job_finish(state, ret);
+			return;
+		}
+		if (state->chip_select == RECOVERY_TARGET_BOTH &&
+		    state->cur_cs == 0) {
+			state->cur_cs = 1;
+			return;
+		}
+		state->cur_cs = state->chip_select == RECOVERY_TARGET_BOTH ?
+				0 : state->chip_select;
+		state->phase = RECOVERY_PHASE_PROGRAM;
+		return;
+
+	case RECOVERY_PHASE_PROGRAM:
+		flash = state->flashes[state->cur_cs];
+		if (!state->update) {
+			printf("Recovery: updating SPI %d:%d firmware region\n",
+			       RECOVERY_SPI_BUS, state->cur_cs);
+			state->update = calloc(1, sizeof(*state->update));
+			if (!state->update) {
+				recovery_job_fail(state, "program",
+						  DFU_STATUS_errFIRMWARE,
+						  -ENOMEM);
+				return;
+			}
+			ret = recovery_update_init(state->update, flash,
+						   state->candidate);
+			if (ret) {
+				recovery_job_fail(state, "program",
+						  DFU_STATUS_errFIRMWARE, ret);
+				return;
+			}
+			state->phase_start = get_timer(0);
+		}
+		ret = recovery_update_step(state->update);
+		if (ret == -EINPROGRESS)
+			return;
+		if (ret) {
+			recovery_job_fail(state,
+					  state->update->failure_phase ?: "program",
+					  state->update->dfu_status ?:
+					  DFU_STATUS_errWRITE, ret);
+			return;
+		}
+		recovery_update_report(state->update);
+		recovery_print_timing("update", state->cur_cs,
+				      state->phase_start);
+		recovery_update_cleanup(state->update);
+		free(state->update);
+		state->update = NULL;
+		ret = recovery_readback_init(state);
+		if (ret) {
+			recovery_job_fail(state, "readback",
+					  DFU_STATUS_errFIRMWARE, ret);
+			return;
+		}
+		state->phase = RECOVERY_PHASE_READBACK;
+		return;
+
+	case RECOVERY_PHASE_READBACK:
+		flash = state->flashes[state->cur_cs];
+		size = min_t(u32, RECOVERY_READBACK_CHUNK,
+			     RECOVERY_FIRMWARE_SIZE - state->readback_offset);
+		last = state->readback_offset + size ==
+		       RECOVERY_FIRMWARE_SIZE;
+		ret = spi_flash_read(flash, state->readback_offset, size,
+				     state->readback_buf);
+		if (ret) {
+			recovery_job_fail(state, "readback",
+					  DFU_STATUS_errFIRMWARE, ret);
+			return;
+		}
+		ret = state->hash_algo->hash_update(state->hash_algo,
+						    state->hash_ctx,
+						    state->readback_buf, size,
+						    last);
+		if (ret) {
+			recovery_job_fail(state, "readback",
+					  DFU_STATUS_errFIRMWARE, ret);
+			return;
+		}
+		state->readback_offset += size;
+		if (get_timer(state->last_progress_ms) >= 1000 || last) {
+			printf("Recovery: readback %u%%\n",
+			       (u32)((u64)state->readback_offset * 100 /
+				     RECOVERY_FIRMWARE_SIZE));
+			state->last_progress_ms = get_timer(0);
+		}
+		if (!last)
+			return;
+
+		ret = state->hash_algo->hash_finish(state->hash_algo,
+						    state->hash_ctx,
+						    state->actual_digest,
+						    sizeof(state->actual_digest));
+		state->hash_ctx = NULL;
+		free(state->readback_buf);
+		state->readback_buf = NULL;
+		recovery_print_timing("readback", state->cur_cs,
+				      state->phase_start);
+		if (ret) {
+			recovery_job_fail(state, "readback",
+					  DFU_STATUS_errFIRMWARE, ret);
+			return;
+		}
+		if (memcmp(state->expected_digest, state->actual_digest,
+			   sizeof(state->expected_digest))) {
+			printf("Recovery: SPI readback digest mismatch\n");
+			recovery_job_fail(state, "readback",
+					  DFU_STATUS_errVERIFY, -EIO);
+			return;
+		}
+		printf("Recovery: SPI %d:%d programming and readback verified\n",
+		       RECOVERY_SPI_BUS, state->cur_cs);
+		recovery_next_program_target(state);
+		return;
+
+	case RECOVERY_PHASE_DONE:
+	case RECOVERY_PHASE_FAILED:
+	case RECOVERY_PHASE_IDLE:
+		return;
+	}
 }
 
 static int verify_and_program_candidate(int target, const void *candidate)
 {
-	int first;
-	int last;
+	struct recovery_dfu_state state = { 0 };
 	int ret;
-	int chip_select;
 
-	/*
-	 * Recovery intentionally does not re-lock flash after programming. The
-	 * successfully booted image owns restoring write protection once it has
-	 * completed its normal initialization.
-	 */
-
-	if (target < 0 || target > RECOVERY_TARGET_BOTH)
-		return -EINVAL;
-
-	printf("Recovery: authenticating candidate before SPI mutation\n");
-	ret = verify_candidate(candidate);
+	ret = recovery_job_start(&state, target, candidate);
 	if (ret)
 		return ret;
 
-	/*
-	 * Recovery boards are expected to populate both CS0 and CS1. Both devices
-	 * are erased below, so fully unlock each flash, where lock control is
-	 * supported, before any persistent state is modified. A missing device is
-	 * therefore fatal rather than treated as an optional slot. A full-device
-	 * request also clears Winbond CMP protection when present.
-	 */
-	for (chip_select = 0; chip_select <= 1; chip_select++) {
-		ret = unlock_recovery_flash(chip_select);
-		if (ret)
-			return ret;
+	while (!recovery_phase_terminal(state.phase)) {
+		recovery_job_step(&state);
+		schedule();
 	}
 
-	/*
-	 * Clear recovery-sensitive persistent state on both devices, matching
-	 * the legacy UART and USB recovery policy. Other persistent contents,
-	 * including firmware logs, remain intact.
-	 */
-	for (chip_select = 0; chip_select <= 1; chip_select++) {
-		ret = erase_recovery_state(chip_select);
-		if (ret)
-			return ret;
-	}
-
-	first = target == RECOVERY_TARGET_BOTH ? 0 : target;
-	last = target == RECOVERY_TARGET_BOTH ? 1 : target;
-	for (chip_select = first; chip_select <= last; chip_select++) {
-		ret = program_candidate(chip_select, candidate);
-		if (ret)
-			return ret;
-	}
-
-	return 0;
+	return state.result;
 }
 
 static int parse_recovery_target(const char *arg)
@@ -1122,7 +1643,12 @@ void dfu_initiated_callback(struct dfu_entity *dfu)
 	    !strcmp(dfu->name, "fw_logs_cs1")) {
 		if (!dfu->r_left) {
 			printf("Recovery: firmware log DFU targets are read-only\n");
-			recovery_dfu.failed = true;
+			recovery_dfu.complete = true;
+			recovery_dfu.chip_select =
+				!strcmp(dfu->name, "fw_logs_cs0") ? 0 : 1;
+			recovery_dfu.total_start = get_timer(0);
+			recovery_job_fail(&recovery_dfu, "target",
+					  DFU_STATUS_errTARGET, -EINVAL);
 		}
 		return;
 	}
@@ -1130,41 +1656,75 @@ void dfu_initiated_callback(struct dfu_entity *dfu)
 	if (strcmp(dfu->name, "recovery_cs0") &&
 	    strcmp(dfu->name, "recovery_cs1") &&
 	    strcmp(dfu->name, "recovery_both")) {
-		recovery_dfu.failed = true;
+		dfu_manifest_set_error(DFU_STATUS_errTARGET);
 		return;
 	}
 
 	if (recovery_dfu.complete) {
 		printf("Recovery: only one image may be transferred per session\n");
-		recovery_dfu.failed = true;
+		dfu_manifest_set_error(DFU_STATUS_errFIRMWARE);
 	}
 }
 
 void dfu_flush_callback(struct dfu_entity *dfu)
 {
-	if (!recovery_dfu.active)
-		return;
+	/* Recovery jobs are armed by the entity's flush_medium callback. */
+}
 
-	if (!strcmp(dfu->name, "fw_logs_cs0") ||
-	    !strcmp(dfu->name, "fw_logs_cs1")) {
-		printf("Recovery: firmware log DFU targets are read-only\n");
-		recovery_dfu.failed = true;
-		return;
+static int recovery_dfu_flush_medium(struct dfu_entity *dfu)
+{
+	int target;
+	int ret;
+
+	if (!recovery_dfu.active)
+		return 0;
+
+	if (!strcmp(dfu->name, "recovery_cs0"))
+		target = 0;
+	else if (!strcmp(dfu->name, "recovery_cs1"))
+		target = 1;
+	else if (!strcmp(dfu->name, "recovery_both"))
+		target = RECOVERY_TARGET_BOTH;
+	else {
+		recovery_dfu.complete = true;
+		recovery_dfu.chip_select = 0;
+		recovery_dfu.total_start = get_timer(0);
+		recovery_job_fail(&recovery_dfu, "target",
+				  DFU_STATUS_errTARGET, -EINVAL);
+		return 0;
 	}
 
 	if (recovery_dfu.complete) {
-		recovery_dfu.failed = true;
-		return;
+		printf("Recovery: rejecting a second image transfer\n");
+		return -EBUSY;
 	}
 
 	recovery_dfu.received = dfu->offset;
-	if (!strcmp(dfu->name, "recovery_cs0"))
-		recovery_dfu.chip_select = 0;
-	else if (!strcmp(dfu->name, "recovery_cs1"))
-		recovery_dfu.chip_select = 1;
-	else
-		recovery_dfu.chip_select = RECOVERY_TARGET_BOTH;
 	recovery_dfu.complete = true;
+	recovery_dfu.chip_select = target;
+	if (recovery_dfu.received != RECOVERY_FIRMWARE_SIZE) {
+		printf("Recovery: incomplete DFU image (%#llx of %#x bytes)\n",
+		       recovery_dfu.received, RECOVERY_FIRMWARE_SIZE);
+		recovery_dfu.total_start = get_timer(0);
+		recovery_job_fail(&recovery_dfu, "download",
+				  DFU_STATUS_errFIRMWARE, -EINVAL);
+		return 0;
+	}
+
+	ret = recovery_job_start(&recovery_dfu, target,
+				 recovery_dfu.candidate);
+	if (ret) {
+		recovery_dfu.total_start = get_timer(0);
+		recovery_job_fail(&recovery_dfu, "start",
+				  DFU_STATUS_errFIRMWARE, ret);
+	}
+
+	return 0;
+}
+
+static unsigned int recovery_dfu_poll_timeout(struct dfu_entity *dfu)
+{
+	return dfu_manifest_poll_interval();
 }
 
 void dfu_error_callback(struct dfu_entity *dfu, const char *msg)
@@ -1173,12 +1733,72 @@ void dfu_error_callback(struct dfu_entity *dfu, const char *msg)
 		return;
 
 	printf("Recovery: DFU error for %s: %s\n", dfu->name, msg);
-	recovery_dfu.failed = true;
+	dfu_manifest_set_error(DFU_STATUS_errUNKNOWN);
+}
+
+void dfu_manifest_step(void)
+{
+	if (recovery_dfu.active)
+		recovery_job_step(&recovery_dfu);
+}
+
+enum dfu_manifest_result dfu_manifest_poll(void)
+{
+	if (recovery_dfu.active) {
+		switch (recovery_dfu.phase) {
+		case RECOVERY_PHASE_AUTH:
+		case RECOVERY_PHASE_DIGEST:
+		case RECOVERY_PHASE_UNLOCK:
+		case RECOVERY_PHASE_ERASE_STATE:
+		case RECOVERY_PHASE_PROGRAM:
+		case RECOVERY_PHASE_READBACK:
+			return DFU_MANIFEST_BUSY;
+		default:
+			break;
+		}
+	}
+
+	if (dfu_manifest_error_pending())
+		return DFU_MANIFEST_FAILED;
+
+	if (!recovery_dfu.active)
+		return DFU_MANIFEST_IDLE;
+
+	switch (recovery_dfu.phase) {
+	case RECOVERY_PHASE_DONE:
+		return DFU_MANIFEST_DONE;
+	case RECOVERY_PHASE_FAILED:
+		return DFU_MANIFEST_FAILED;
+	case RECOVERY_PHASE_IDLE:
+		return DFU_MANIFEST_IDLE;
+	case RECOVERY_PHASE_AUTH:
+	case RECOVERY_PHASE_DIGEST:
+	case RECOVERY_PHASE_UNLOCK:
+	case RECOVERY_PHASE_ERASE_STATE:
+	case RECOVERY_PHASE_PROGRAM:
+	case RECOVERY_PHASE_READBACK:
+		break;
+	}
+
+	return DFU_MANIFEST_FAILED;
+}
+
+u8 dfu_manifest_status(void)
+{
+	if (dfu_manifest_error_pending())
+		return DFU_STATUS_errUNKNOWN;
+
+	return recovery_dfu.dfu_status ?: DFU_STATUS_errFIRMWARE;
+}
+
+unsigned int dfu_manifest_poll_interval(void)
+{
+	return 250;
 }
 
 bool dfu_usb_get_reset(void)
 {
-	/* Verification must complete before a recovery-requested reset. */
+	/* Recovery reset is host-controlled after final DFU status is consumed. */
 	return !recovery_dfu.active;
 }
 
@@ -1192,7 +1812,7 @@ static int do_verified_recovery_dfu(struct cmd_tbl *cmdtp, int flag, int argc,
 	phys_addr_t load_addr = RECOVERY_DEFAULT_LOAD_ADDR;
 	phys_addr_t log_addr;
 	void *log_buffers = NULL;
-	void *candidate;
+	void *candidate = NULL;
 	int ret;
 	int i;
 
@@ -1244,37 +1864,36 @@ static int do_verified_recovery_dfu(struct cmd_tbl *cmdtp, int flag, int argc,
 	memset(&recovery_dfu, 0, sizeof(recovery_dfu));
 	recovery_dfu.active = true;
 	recovery_dfu.chip_select = -1;
-
-	ret = dfu_init_env_entities("ram", "0");
-	if (ret)
-		goto stop;
-
-	printf("Recovery: stage exactly %#x bytes into one DFU target\n",
-	       RECOVERY_FIRMWARE_SIZE);
-	ret = run_usb_dnl_gadget(controller, "usb_dnl_dfu");
-	dfu_free_entities();
-	if (ret)
-		goto stop;
-
-	if (recovery_dfu.failed || !recovery_dfu.complete ||
-	    recovery_dfu.received != RECOVERY_FIRMWARE_SIZE) {
-		printf("Recovery: incomplete DFU image (%#llx of %#x bytes)\n",
-		       recovery_dfu.received, RECOVERY_FIRMWARE_SIZE);
-		ret = -EINVAL;
-		goto stop;
-	}
-
+	recovery_dfu.phase = RECOVERY_PHASE_IDLE;
 	candidate = map_sysmem(load_addr, RECOVERY_FIRMWARE_SIZE);
 	if (!candidate) {
 		ret = -ENOMEM;
 		goto stop;
 	}
+	recovery_dfu.candidate = candidate;
 
-	ret = verify_and_program_candidate(recovery_dfu.chip_select,
-					   candidate);
-	unmap_sysmem(candidate);
+	ret = dfu_init_env_entities("ram", "0");
+	if (ret)
+		goto stop;
+	/* Only recovery downloads arm a programming job; log targets are uploads. */
+	for (i = 0; i < 3; i++) {
+		dfu_get_entity(i)->flush_medium = recovery_dfu_flush_medium;
+		dfu_get_entity(i)->poll_timeout = recovery_dfu_poll_timeout;
+	}
+
+	printf("Recovery: stage exactly %#x bytes into one DFU target\n",
+	       RECOVERY_FIRMWARE_SIZE);
+	ret = run_usb_dnl_gadget(controller, "usb_dnl_dfu");
+	dfu_free_entities();
+	if (!ret && recovery_dfu.phase == RECOVERY_PHASE_DONE)
+		ret = recovery_dfu.result;
+	else if (!ret)
+		ret = recovery_dfu.result ?: -ECANCELED;
 
 stop:
+	recovery_job_cleanup(&recovery_dfu);
+	if (candidate)
+		unmap_sysmem(candidate);
 	recovery_dfu.active = false;
 restore_env:
 	if (saved_alt_info) {

@@ -175,36 +175,57 @@ static int do_spi_flash_probe(int argc, char *const argv[])
  * @param skipped	Count of skipped data (incremented by this function)
  * Return: NULL if OK, else a string containing the stage which failed
  */
+struct spi_flash_update_timing {
+	ulong compare_ms;
+	ulong erase_ms;
+	ulong program_ms;
+};
+
 static const char *spi_flash_update_block(struct spi_flash *flash, u32 offset,
-		size_t len, const char *buf, char *cmp_buf, size_t *skipped)
+		size_t len, const char *buf, char *cmp_buf, size_t *skipped,
+		struct spi_flash_update_timing *timing)
 {
 	char *ptr = (char *)buf;
 	u32 start_offset = offset % flash->sector_size;
 	u32 read_offset = offset - start_offset;
+	ulong phase_start;
 
 	debug("offset=%#x+%#x, sector_size=%#x, len=%#zx\n",
 	      read_offset, start_offset, flash->sector_size, len);
 	/* Read the entire sector so to allow for rewriting */
-	if (spi_flash_read(flash, read_offset, flash->sector_size, cmp_buf))
+	phase_start = get_timer(0);
+	if (spi_flash_read(flash, read_offset, flash->sector_size, cmp_buf)) {
+		timing->compare_ms += get_timer(phase_start);
 		return "read";
+	}
 	/* Compare only what is meaningful (len) */
 	if (memcmp(cmp_buf + start_offset, buf, len) == 0) {
+		timing->compare_ms += get_timer(phase_start);
 		debug("Skip region %x+%x size %zx: no change\n",
 		      start_offset, read_offset, len);
 		*skipped += len;
 		return NULL;
 	}
+	timing->compare_ms += get_timer(phase_start);
 	/* Erase the entire sector */
-	if (spi_flash_erase(flash, offset, flash->sector_size))
+	phase_start = get_timer(0);
+	if (spi_flash_erase(flash, offset, flash->sector_size)) {
+		timing->erase_ms += get_timer(phase_start);
 		return "erase";
+	}
+	timing->erase_ms += get_timer(phase_start);
 	/* If it's a partial sector, copy the data into the temp-buffer */
 	if (len != flash->sector_size) {
 		memcpy(cmp_buf + start_offset, buf, len);
 		ptr = cmp_buf;
 	}
 	/* Write one complete sector */
-	if (spi_flash_write(flash, offset, flash->sector_size, ptr))
+	phase_start = get_timer(0);
+	if (spi_flash_write(flash, offset, flash->sector_size, ptr)) {
+		timing->program_ms += get_timer(phase_start);
 		return "write";
+	}
+	timing->program_ms += get_timer(phase_start);
 
 	return NULL;
 }
@@ -229,6 +250,7 @@ int spi_flash_update(struct spi_flash *flash, u32 offset, size_t len,
 	size_t todo;		/* number of bytes to do in this pass */
 	size_t skipped = 0;	/* statistics */
 	const ulong start_time = get_timer(0);
+	struct spi_flash_update_timing timing = {};
 	size_t scale = 1;
 	const char *start_buf = buf;
 	ulong delta;
@@ -251,7 +273,7 @@ int spi_flash_update(struct spi_flash *flash, u32 offset, size_t len,
 				last_update = get_timer(0);
 			}
 			err_oper = spi_flash_update_block(flash, offset, todo,
-					buf, cmp_buf, &skipped);
+					buf, cmp_buf, &skipped, &timing);
 		}
 	} else {
 		err_oper = "malloc";
@@ -268,6 +290,11 @@ int spi_flash_update(struct spi_flash *flash, u32 offset, size_t len,
 	       skipped);
 	printf(" in %ld.%lds, speed %ld B/s\n",
 	       delta / 1000, delta % 1000, bytes_per_second(len, start_time));
+	printf("SPI update phases: read-compare=%lu.%03lus erase=%lu.%03lus "
+	       "program=%lu.%03lus\n",
+	       timing.compare_ms / 1000, timing.compare_ms % 1000,
+	       timing.erase_ms / 1000, timing.erase_ms % 1000,
+	       timing.program_ms / 1000, timing.program_ms % 1000);
 
 	return 0;
 }
