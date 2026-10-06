@@ -468,19 +468,16 @@ static int handle_fru(struct udevice *dev, unsigned int eeprom_offset,
 						&mrec_hdr, current_map_idx);
 			if (ret < 0)
 				return ret; /* Error */
-			if (ret > 0) {
-				mac_found = true;
-				break; /* Found MAC */
-			}
 
-			/* Check for last record */
-			if (mrec_hdr.type & FRU_TYPE_LAST_LIST) {
+			/* Consume the record that was just processed */
+			if (mrec_hdr.type & FRU_TYPE_LAST_LIST)
 				mrec_offset = 0;
-				break;
-			}
+			else
+				mrec_offset += sizeof(mrec_hdr) + mrec_hdr.len;
 
-			/* Move to next record */
-			mrec_offset += sizeof(mrec_hdr) + mrec_hdr.len;
+			mac_found = ret > 0;
+			if (mac_found || !mrec_offset)
+				break;
 		}
 
 		if (!mac_found)
