@@ -4292,6 +4292,263 @@ static struct spi_nor_fixups w25q02gjv_fixups = {
 };
 #endif
 
+#ifdef CONFIG_SPI_FLASH_ISSI
+/* IS25WP512MG, datasheet Rev. A10, sections 6.5 and 8.51-8.59. */
+#define ISSI512MG_JEDEC_TYPE	0x70
+#define ISSI512MG_JEDEC_CAPACITY	0x20
+#define ISSI512MG_RDFR		0x48
+#define ISSI512MG_RDASP		0x2b
+#define ISSI512MG_RDPLB		0xa7
+#define ISSI512MG_RDDYB4		0xe0
+#define ISSI512MG_WRDYB4		0xe1
+#define ISSI512MG_RDPPB4		0xe2
+#define ISSI512MG_ERPPB		0xe4
+#define ISSI512MG_MODE_MASK	GENMASK(2, 1)
+#define ISSI512MG_PERSISTENT	BIT(2)
+#define ISSI512MG_TBPARM		BIT(15)
+#define ISSI512MG_PPBLK		BIT(0)
+#define ISSI512MG_FREEZE		BIT(7)
+#define ISSI512MG_BP_MASK		GENMASK(5, 2)
+#define ISSI512MG_TBS		BIT(1)
+
+static int issi512mg_read_aspr(struct spi_nor *nor, u16 *aspr)
+{
+	u8 value[2];
+	int ret;
+
+	ret = nor->read_reg(nor, ISSI512MG_RDASP, value, sizeof(value));
+	if (ret < 0)
+		return ret;
+	*aspr = value[0] | (value[1] << 8);
+
+	/* Never program OTP ASPR bits or attempt a password unlock. */
+	if ((*aspr & ISSI512MG_MODE_MASK) != ISSI512MG_MODE_MASK &&
+	    (*aspr & ISSI512MG_MODE_MASK) != ISSI512MG_PERSISTENT)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static u32 issi512mg_unit_size(struct spi_nor *nor, u32 address, u16 aspr)
+{
+	/* Thirty-two 4KiB parameter sectors replace two 64KiB blocks. */
+	if (aspr & ISSI512MG_TBPARM) {
+		if (address < 2 * SZ_64K)
+			return SZ_4K;
+	} else if (address >= nor->mtd.size - 2 * SZ_64K) {
+		return SZ_4K;
+	}
+
+	return SZ_64K;
+}
+
+static int issi512mg_read_protection(struct spi_nor *nor, u8 opcode,
+				   u32 address)
+{
+	struct spi_mem_op op =
+		SPI_MEM_OP(SPI_MEM_OP_CMD(opcode, 0),
+			   SPI_MEM_OP_ADDR(4, address, 0),
+			   SPI_MEM_OP_NO_DUMMY,
+			   SPI_MEM_OP_DATA_IN(1, NULL, 0));
+	u8 value;
+	int ret;
+
+	spi_nor_setup_op(nor, &op, nor->reg_proto);
+	ret = spi_nor_read_write_reg(nor, &op, &value);
+	if (ret < 0)
+		return ret;
+	if (value != 0 && value != 0xff)
+		return -EIO;
+
+	return value;
+}
+
+static int issi512mg_read_map(struct spi_nor *nor, u16 aspr,
+			    u32 start, u32 end,
+			    bool *ppb_locked, bool *dyb_locked)
+{
+	u32 address;
+	int ret;
+
+	*ppb_locked = false;
+	*dyb_locked = false;
+	/* Include the protection unit containing an unaligned start. */
+	address = start & ~(issi512mg_unit_size(nor, start, aspr) - 1);
+	for (; address < end;
+	     address += issi512mg_unit_size(nor, address, aspr)) {
+		ret = issi512mg_read_protection(nor, ISSI512MG_RDPPB4, address);
+		if (ret < 0)
+			return ret;
+		*ppb_locked |= ret == 0;
+		ret = issi512mg_read_protection(nor, ISSI512MG_RDDYB4, address);
+		if (ret < 0)
+			return ret;
+		*dyb_locked |= ret == 0;
+	}
+
+	return 0;
+}
+
+static int issi512mg_is_unlocked(struct spi_nor *nor, loff_t ofs, u64 len)
+{
+	/* Table 6.4: protected block counts for the standard 64KiB part. */
+	static const u16 bp_blocks[] = {
+		0, 1, 2, 4, 8, 16, 32, 64,
+		128, 256, 512, 768, 896, 960, 992, 1024,
+	};
+	bool ppb_locked, dyb_locked;
+	size_t bp_len;
+	u16 aspr;
+	u8 fr;
+	int ret;
+
+	if (ofs < 0 || (u64)ofs > nor->mtd.size ||
+	    len > nor->mtd.size - (u64)ofs)
+		return -EINVAL;
+	if (!len)
+		return 1;
+	ret = issi512mg_read_aspr(nor, &aspr);
+	if (ret)
+		return ret;
+	ret = read_sr(nor);
+	if (ret < 0)
+		return ret;
+	bp_len = bp_blocks[(ret & ISSI512MG_BP_MASK) >> 2] * SZ_64K;
+	if (bp_len) {
+		ret = nor->read_reg(nor, ISSI512MG_RDFR, &fr, 1);
+		if (ret < 0)
+			return ret;
+		/* TBS is independent of ASPR's parameter-sector selection. */
+		if (fr & ISSI512MG_TBS) {
+			if (ofs < bp_len)
+				return 0;
+		} else if (ofs + len > nor->mtd.size - bp_len) {
+			return 0;
+		}
+	}
+	ret = issi512mg_read_map(nor, aspr, ofs, ofs + len,
+			       &ppb_locked, &dyb_locked);
+	if (ret)
+		return ret;
+
+	return !ppb_locked && !dyb_locked;
+}
+
+static int issi512mg_unlock(struct spi_nor *nor, loff_t ofs, u64 len)
+{
+	bool ppb_locked, dyb_locked;
+	u16 aspr;
+	u32 address;
+	u8 lock, expected;
+	int sr, ret;
+
+	if (!len)
+		return 0;
+	/* ERPPB is global. Refuse partial requests before any SPI mutation. */
+	if (ofs || len != nor->mtd.size)
+		return -EOPNOTSUPP;
+	ret = issi512mg_read_aspr(nor, &aspr);
+	if (ret)
+		return ret;
+	ret = issi512mg_read_map(nor, aspr, 0, nor->mtd.size,
+			       &ppb_locked, &dyb_locked);
+	if (ret)
+		return ret;
+	sr = read_sr(nor);
+	if (sr < 0)
+		return sr;
+	if (!ppb_locked && !dyb_locked && !(sr & ISSI512MG_BP_MASK))
+		return 0;
+	ret = nor->read_reg(nor, ISSI512MG_RDPLB, &lock, 1);
+	if (ret < 0)
+		return ret;
+	if ((ppb_locked && !(lock & ISSI512MG_PPBLK)) ||
+	    ((sr & ISSI512MG_BP_MASK) && (lock & ISSI512MG_FREEZE)))
+		return -EACCES;
+
+	if (sr & ISSI512MG_BP_MASK) {
+		/*
+		 * Recovery intentionally clears nonvolatile SRWD with BP. Preserve
+		 * QE and verify WRSR before erasing any PPBs.
+		 */
+		expected = sr & ~(ISSI512MG_BP_MASK | SR_SRWD | SR_WIP | SR_WEL);
+		ret = write_enable(nor);
+		if (ret < 0)
+			return ret;
+		ret = write_sr(nor, expected);
+		if (ret < 0)
+			return ret;
+		ret = spi_nor_wait_till_ready(nor);
+		if (ret < 0)
+			return ret;
+		ret = read_sr(nor);
+		if (ret < 0)
+			return ret;
+		if ((ret & ~(SR_WIP | SR_WEL)) != expected)
+			return -EIO;
+	}
+	if (ppb_locked) {
+		ret = write_enable(nor);
+		if (ret < 0)
+			return ret;
+		ret = nor->write_reg(nor, ISSI512MG_ERPPB, NULL, 0);
+		if (ret < 0)
+			return ret;
+		ret = spi_nor_wait_till_ready(nor);
+		if (ret < 0)
+			return ret;
+	}
+	if (dyb_locked) {
+		for (address = 0; address < nor->mtd.size;
+		     address += issi512mg_unit_size(nor, address, aspr)) {
+			struct spi_mem_op op =
+				SPI_MEM_OP(SPI_MEM_OP_CMD(ISSI512MG_WRDYB4, 0),
+					   SPI_MEM_OP_ADDR(4, address, 0),
+					   SPI_MEM_OP_NO_DUMMY,
+					   SPI_MEM_OP_DATA_OUT(1, NULL, 0));
+			u8 value = 0xff;
+
+			ret = issi512mg_read_protection(nor, ISSI512MG_RDDYB4,
+						      address);
+			if (ret < 0)
+				return ret;
+			if (ret == 0xff)
+				continue;
+			ret = write_enable(nor);
+			if (ret < 0)
+				return ret;
+			spi_nor_setup_op(nor, &op, nor->reg_proto);
+			ret = spi_nor_read_write_reg(nor, &op, &value);
+			if (ret < 0)
+				return ret;
+			ret = spi_nor_wait_till_ready(nor);
+			if (ret < 0)
+				return ret;
+		}
+	}
+
+	ret = issi512mg_is_unlocked(nor, ofs, len);
+	return ret < 0 ? ret : ret ? 0 : -EIO;
+}
+
+static int issi512mg_lock(struct spi_nor *nor, loff_t ofs, u64 len)
+{
+	/* This driver only supports the chip's full-device unlock sequence. */
+	return -EOPNOTSUPP;
+}
+
+static void issi512mg_post_fixup(struct spi_nor *nor)
+{
+	nor->flash_lock = issi512mg_lock;
+	nor->flash_unlock = issi512mg_unlock;
+	nor->flash_is_unlocked = issi512mg_is_unlocked;
+}
+
+static struct spi_nor_fixups issi512mg_fixups = {
+	.post_fixup = issi512mg_post_fixup,
+};
+#endif /* CONFIG_SPI_FLASH_ISSI */
+
 #if CONFIG_IS_ENABLED(SPI_FLASH_MACRONIX)
 /**
  * spi_nor_macronix_octal_dtr_enable() - Enable octal DTR on Macronix flashes.
@@ -4521,6 +4778,12 @@ int spi_nor_remove(struct spi_nor *nor)
 
 void spi_nor_set_fixups(struct spi_nor *nor)
 {
+#ifdef CONFIG_SPI_FLASH_ISSI
+	if (JEDEC_MFR(nor->info) == SNOR_MFR_ISSI &&
+	    nor->info->id[1] == ISSI512MG_JEDEC_TYPE &&
+	    nor->info->id[2] == ISSI512MG_JEDEC_CAPACITY)
+		nor->fixups = &issi512mg_fixups;
+#endif
 #ifdef CONFIG_SPI_FLASH_SPANSION
 	if (JEDEC_MFR(nor->info) == SNOR_MFR_CYPRESS) {
 		switch (nor->info->id[1]) {
