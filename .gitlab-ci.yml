@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0+
 
 variables:
-  DEFAULT_TAG: ""
+  # NVIDIA runners refuse untagged jobs. baseos-infra is the amd64 pool.
+  DEFAULT_TAG: "baseos-infra"
   MIRROR_DOCKER: docker.io
 
 default:
