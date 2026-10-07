@@ -299,6 +299,7 @@ int env_set_mac_force(const char *varname, const char *varvalue)
 {
 	const char * const argv[4] = { "setenv", varname, varvalue, NULL };
 	int env_flag;
+	int ret;
 
 	if (!varname || !varvalue || !varvalue[0])
 		return -EINVAL;
@@ -307,8 +308,9 @@ int env_set_mac_force(const char *varname, const char *varvalue)
 		return -EPERM;
 
 	env_flag = env_get(varname) ? H_PROGRAMMATIC | H_FORCE : H_PROGRAMMATIC;
+	ret = _do_env_set(0, 3, (char * const *)argv, env_flag);
 
-	return _do_env_set(0, 3, (char * const *)argv, env_flag);
+	return ret > 0 ? -EIO : ret;
 }
 
 #ifndef CONFIG_SPL_BUILD

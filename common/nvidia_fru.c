@@ -319,6 +319,7 @@ static int process_mellanox_fru_record(u8 *payload_buf,
 	char *env_mac;
 	u8 mac[ETH_ALEN];
 	u8 calc_csum;
+	int ret;
 
 	/* Prevent integer underflow */
 	if (mrec_hdr->len < FRU_OEM_MACS_OFFSET)
@@ -361,17 +362,17 @@ static int process_mellanox_fru_record(u8 *payload_buf,
 		printf("  -> %s already set to %s (no change)\n",
 		       ethname, macstr);
 	} else {
-		if (env_set_mac_force(ethname, macstr) == 0) {
-			if (env_mac)
-				printf("  -> Updated %s = %s\n",
-				       ethname, macstr);
-			else
-				printf("  -> Set %s = %s\n",
-				       ethname, macstr);
-		} else {
-			printf("  -> ERROR: Failed to set %s\n",
-			       ethname);
+		ret = env_set_mac_force(ethname, macstr);
+		if (ret) {
+			printf("  -> ERROR: Failed to set %s: %d\n",
+			       ethname, ret);
+			return ret;
 		}
+
+		if (env_mac)
+			printf("  -> Updated %s = %s\n", ethname, macstr);
+		else
+			printf("  -> Set %s = %s\n", ethname, macstr);
 	}
 
 	return 1; /* MAC found and set */
