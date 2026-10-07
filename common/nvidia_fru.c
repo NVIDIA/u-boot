@@ -68,6 +68,16 @@ struct eeprom_info {
 	unsigned int offset_len; /* EEPROM internal offset length */
 };
 
+/**
+ * sum_bytes - Calculate an 8-bit checksum sum
+ * @p: Data to sum
+ * @len: Number of bytes in @p
+ *
+ * The accumulator intentionally wraps modulo 256, as required by IPMI FRU
+ * checksums.
+ *
+ * Return: Sum of all bytes modulo 256
+ */
 static u8 sum_bytes(const u8 *p, size_t len)
 {
 	u8 s = 0;
@@ -77,6 +87,12 @@ static u8 sum_bytes(const u8 *p, size_t len)
 	return s;
 }
 
+/**
+ * validate_common_hdr - Validate an IPMI FRU common header
+ * @hdr: Common header to validate
+ *
+ * Return: 0 on success, or a negative error code
+ */
 static int validate_common_hdr(const struct nvidia_fru_common_hdr *hdr)
 {
 	if (!hdr)
