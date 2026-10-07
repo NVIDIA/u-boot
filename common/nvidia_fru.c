@@ -77,14 +77,11 @@ static u8 sum_bytes(const u8 *p, size_t len)
 	return s;
 }
 
-static int validate_common_hdr(const struct nvidia_fru_common_hdr *hdr,
-			       size_t buf_len)
+static int validate_common_hdr(const struct nvidia_fru_common_hdr *hdr)
 {
 	if (!hdr)
 		return -EINVAL;
 	if ((hdr->version & FRU_VER_MASK) != 0x1)
-		return -EINVAL;
-	if (buf_len < sizeof(*hdr))
 		return -EINVAL;
 	if (sum_bytes((const u8 *)hdr, sizeof(*hdr)) != 0) {
 		printf("Common header checksum failed\n");
@@ -398,6 +395,7 @@ static int handle_fru(struct udevice *dev, unsigned int eeprom_offset,
 	struct nvidia_fru_multirec_hdr mrec_hdr;
 	u32 mac_map[MAX_ETH_NUM];
 	int map_len = 0, current_map_idx = 0;
+	size_t fru_size = CONFIG_NVIDIA_FRU_MAX_SIZE;
 	size_t mrec_offset;
 	int ret;
 
@@ -411,13 +409,18 @@ static int handle_fru(struct udevice *dev, unsigned int eeprom_offset,
 	}
 
 	/* Step 1: Read and validate FRU common header */
+	if (fru_size < sizeof(hdr)) {
+		printf("FRU region is too small for the common header\n");
+		return -EOVERFLOW;
+	}
+
 	ret = dm_i2c_read(dev, eeprom_offset, (u8 *)&hdr, sizeof(hdr));
 	if (ret) {
 		printf("I2C read common header failed: %d\n", ret);
 		return ret;
 	}
 
-	ret = validate_common_hdr(&hdr, sizeof(hdr) + CONFIG_NVIDIA_FRU_MAX_SIZE);
+	ret = validate_common_hdr(&hdr);
 	if (ret) {
 		printf("Invalid FRU common header (error: %d)\n", ret);
 		return ret;
@@ -446,6 +449,11 @@ static int handle_fru(struct udevice *dev, unsigned int eeprom_offset,
 
 		while (!mac_found) {
 			/* Read multirec header */
+			if (mrec_offset > fru_size - sizeof(mrec_hdr)) {
+				printf("Multirec header exceeds FRU region\n");
+				return -EOVERFLOW;
+			}
+
 			ret = dm_i2c_read(dev, eeprom_offset + mrec_offset,
 					  (u8 *)&mrec_hdr, sizeof(mrec_hdr));
 			if (ret) {
@@ -462,6 +470,12 @@ static int handle_fru(struct udevice *dev, unsigned int eeprom_offset,
 					printf("Warning: Continuing despite checksum failure\n");
 				else
 					return -EBADMSG;
+			}
+
+			if (mrec_hdr.len >
+			    fru_size - mrec_offset - sizeof(mrec_hdr)) {
+				printf("Multirec payload exceeds FRU region\n");
+				return -EOVERFLOW;
 			}
 
 			/* Handle OEM record processing */
