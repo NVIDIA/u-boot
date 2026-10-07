@@ -386,7 +386,7 @@ static int process_mellanox_fru_record(u8 *payload_buf,
  *
  * Reads FRU incrementally (header-by-header) to minimize RAM usage.
  * Currently extracts: MAC addresses from OEM MultiRecord area.
- * If mac-map is provided, will try to collect exactly that many MACs.
+ * If mac-map is provided, it must contain one cell for each of eth0..eth5.
  * Future: Can be extended to parse other FRU fields.
  *
  * Returns: 0 on success, negative error code on failure

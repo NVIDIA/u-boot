@@ -20,8 +20,8 @@
  *
  * Device tree requirements:
  *   - A "fru" subnode under an I2C EEPROM node with "compatible = fru-eeprom"
- *   - Optional "mac-map" property to specify which eth interfaces need MACs
- *     Example: mac-map = <0 0 1>; means eth2addr will be set from FRU MAC[0]
+ *   - Optional six-cell "mac-map" property for eth0 through eth5
+ *     Example: mac-map = <0 0 1 0 0 0>; sets eth2addr from FRU MAC[0]
  *
  * Future extensible for: serial numbers, part numbers, manufacturing dates, etc.
  *
