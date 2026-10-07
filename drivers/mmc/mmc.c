@@ -2864,6 +2864,10 @@ int mmc_get_op_cond(struct mmc *mmc, bool quiet)
 
 		if (!uclass_get_device_by_phandle(UCLASS_PWRSEQ, mmc->dev,
 						  "mmc-pwrseq", &pwr_dev)) {
+			/*
+			 * The card may still initialize if this optional reset
+			 * fails, so let normal MMC initialization decide.
+			 */
 			err = pwrseq_set_power(pwr_dev, true);
 			if (err)
 				pr_warn("%s: pwrseq reset failed: %d\n",
